@@ -8,6 +8,15 @@ import com.example.model.AppTab
 import com.example.model.BindDialogState
 import com.example.model.BoundDevice
 import com.example.model.DeviceStatusFilter
+import com.example.model.EspBleDeviceItem
+import com.example.model.EspProtoVerInfo
+import com.example.model.EspProvisionCredentialsProvider
+import com.example.model.EspProvisionPhase
+import com.example.model.EspQrConfig
+import com.example.model.EspSecurityMode
+import com.example.model.EspTransportMode
+import com.example.model.EspWifiApItem
+import com.example.model.IST_VENDOR_NAME
 import com.example.model.NdefPayloadFormat
 import com.example.model.NfcAvailability
 import com.example.model.NfcLogEntry
@@ -19,10 +28,13 @@ import com.example.model.ProvisionStep
 import com.example.model.QuickProvisionState
 import com.example.model.QuickProvisionStep
 import com.example.model.TagInspectorState
+import com.example.model.WifiProvisionState
+import com.example.model.WifiProvisionStep
 import com.example.nfc.NfcClearResult
 import com.example.nfc.NfcHelper
 import com.example.nfc.NfcWriteResult
 import com.example.nfc.TagReadOutcome
+import com.example.wifi.EspProvisionHelper
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -76,6 +88,9 @@ class ProvisionerViewModel(
         QuickProvisionState(format = _preferredFormat.value)
     )
     val quickProvision: StateFlow<QuickProvisionState> = _quickProvision.asStateFlow()
+
+    private val _wifiProvision = MutableStateFlow(WifiProvisionState())
+    val wifiProvision: StateFlow<WifiProvisionState> = _wifiProvision.asStateFlow()
 
     private val _snackbarMessage = MutableStateFlow<String?>(null)
     val snackbarMessage: StateFlow<String?> = _snackbarMessage.asStateFlow()
@@ -326,6 +341,19 @@ class ProvisionerViewModel(
         _provisionDialog.update {
             it.copy(password = password, passwordError = null, writeError = null)
         }
+    }
+
+    fun applyScannedWifiToProvisionDialog(ssid: String, password: String) {
+        _provisionDialog.update {
+            it.copy(
+                ssid = ssid.trim(),
+                password = password,
+                ssidError = null,
+                passwordError = null,
+                writeError = null
+            )
+        }
+        _snackbarMessage.value = "已扫码填入 Wi-Fi「${ssid.trim()}」"
     }
 
     fun updateProvisionFormat(format: NdefPayloadFormat) {
@@ -793,6 +821,25 @@ class ProvisionerViewModel(
         }
     }
 
+    fun applyScannedWifiToQuickProvision(ssid: String, password: String, deviceName: String? = null) {
+        _quickProvision.update { state ->
+            state.copy(
+                deviceName = if (state.deviceName.isBlank() && !deviceName.isNullOrBlank()) {
+                    deviceName.trim()
+                } else {
+                    state.deviceName
+                },
+                ssid = ssid.trim(),
+                password = password,
+                nameError = null,
+                ssidError = null,
+                passwordError = null,
+                writeError = null
+            )
+        }
+        _snackbarMessage.value = "已扫码填入 Wi-Fi「${ssid.trim()}」"
+    }
+
     fun updateQuickProvisionFormat(format: NdefPayloadFormat) {
         _preferredFormat.value = format
         repository.savePreferredFormat(format)
@@ -1056,6 +1103,483 @@ class ProvisionerViewModel(
                     it.copy(writeError = result.message)
                 }
             }
+        }
+    }
+
+    // --- Wireless (BLE / SoftAP) Provisioning Flow (Non-NFC Phones) ---
+
+    fun selectEspTransport(transport: EspTransportMode) {
+        _wifiProvision.update {
+            it.copy(transport = transport, errorMessage = null)
+        }
+    }
+
+    fun selectEspSecurity(security: EspSecurityMode) {
+        _wifiProvision.update {
+            it.copy(security = security, errorMessage = null)
+        }
+    }
+
+    fun updateEspDeviceAlias(alias: String) {
+        _wifiProvision.update {
+            it.copy(deviceAlias = alias, errorMessage = null)
+        }
+    }
+
+    fun updateEspBlePrefix(prefix: String) {
+        _wifiProvision.update {
+            it.copy(blePrefix = prefix, errorMessage = null)
+        }
+    }
+
+    fun updateEspSoftApSsid(ssid: String) {
+        _wifiProvision.update {
+            it.copy(softApSsid = ssid, errorMessage = null)
+        }
+    }
+
+    fun updateEspSoftApPassword(password: String) {
+        _wifiProvision.update {
+            it.copy(softApPassword = password, errorMessage = null)
+        }
+    }
+
+    fun updateEspSoftApSuffixFilter(suffix: String) {
+        _wifiProvision.update {
+            it.copy(softApSuffixFilter = suffix.trim().uppercase(), errorMessage = null)
+        }
+    }
+
+    fun updateEspUsername(username: String) {
+        _wifiProvision.update {
+            it.copy(username = username, errorMessage = null)
+        }
+    }
+
+    fun updateEspPop(pop: String) {
+        _wifiProvision.update {
+            it.copy(pop = pop, errorMessage = null)
+        }
+    }
+
+    fun applyEspQrConfig(config: EspQrConfig) {
+        _wifiProvision.update { state ->
+            val resolvedSecurity = config.security ?: EspSecurityMode.SEC_2
+            val (resolvedUser, resolvedPop) = EspProvisionCredentialsProvider.resolveCredentials(
+                securityMode = resolvedSecurity,
+                inputUsername = config.username.ifBlank { state.username },
+                inputPop = config.pop.ifBlank { state.pop }
+            )
+            state.copy(
+                transport = config.transport,
+                security = resolvedSecurity,
+                pop = if (resolvedSecurity == EspSecurityMode.SEC_0) "" else resolvedPop,
+                username = if (resolvedSecurity == EspSecurityMode.SEC_2) resolvedUser else state.username,
+                blePrefix = if (config.transport == EspTransportMode.BLE) config.deviceName else state.blePrefix,
+                softApSsid = if (config.transport == EspTransportMode.SOFTAP) config.deviceName else state.softApSsid,
+                softApPassword = if (config.transport == EspTransportMode.SOFTAP) config.softApPassword else state.softApPassword,
+                deviceAlias = config.deviceAlias.ifBlank { state.deviceAlias.ifBlank { config.deviceName } },
+                targetSsid = config.targetSsid.ifBlank { state.targetSsid },
+                targetPassword = if (config.targetSsid.isNotBlank()) config.targetPassword else state.targetPassword,
+                qrWarnings = config.validationWarnings,
+                errorMessage = null
+            )
+        }
+        _snackbarMessage.value = "已导入 ESP ${config.transport.shortLabel} 配网参数：${config.deviceName}"
+    }
+
+    fun applyScannedWifiToSoftAp(ssid: String, password: String) {
+        val trimmedSsid = ssid.trim()
+        _wifiProvision.update {
+            it.copy(
+                transport = EspTransportMode.SOFTAP,
+                softApSsid = trimmedSsid,
+                softApPassword = password,
+                errorMessage = null
+            )
+        }
+        _snackbarMessage.value = "已扫码填入 SoftAP 热点「$trimmedSsid」"
+    }
+
+    fun applyScannedWifiToEspTarget(ssid: String, password: String, customMessage: String? = null) {
+        val trimmedSsid = ssid.trim()
+        _wifiProvision.update {
+            it.copy(
+                targetSsid = trimmedSsid,
+                targetPassword = password,
+                ssidError = null,
+                passwordError = null,
+                errorMessage = null
+            )
+        }
+        _snackbarMessage.value = customMessage ?: "已扫码填入目标 Wi-Fi「$trimmedSsid」"
+    }
+
+    fun proceedEspToConnectStep(): Boolean {
+        val state = _wifiProvision.value
+        if (state.security == EspSecurityMode.SEC_2 && state.username.trim().isEmpty()) {
+            _wifiProvision.update {
+                it.copy(errorMessage = "Security 2 模式必须填写用户名（默认 ${EspProvisionCredentialsProvider.DEV_USERNAME}）")
+            }
+            return false
+        }
+        if (state.security == EspSecurityMode.SEC_2 && state.pop.isEmpty()) {
+            _wifiProvision.update {
+                it.copy(errorMessage = "Security 2 模式必须填写 PoP 校验码（默认 ${EspProvisionCredentialsProvider.DEV_POP}）")
+            }
+            return false
+        }
+        _wifiProvision.update {
+            it.copy(
+                step = WifiProvisionStep.SCAN_AND_CONNECT,
+                bleDevices = emptyList(),
+                espWifiList = emptyList(),
+                isScanningBle = false,
+                isConnecting = false,
+                connectingStageMessage = "",
+                errorMessage = null
+            )
+        }
+        return true
+    }
+
+    fun backToEspSetup() {
+        _wifiProvision.update {
+            it.copy(
+                step = WifiProvisionStep.SETUP,
+                isScanningBle = false,
+                isConnecting = false,
+                connectingStageMessage = "",
+                errorMessage = null
+            )
+        }
+    }
+
+    fun backToEspConnect() {
+        _wifiProvision.update {
+            it.copy(
+                step = WifiProvisionStep.SCAN_AND_CONNECT,
+                isConnecting = false,
+                connectingStageMessage = "",
+                isScanningDeviceWifi = false,
+                isProvisioning = false,
+                provisionPhase = EspProvisionPhase.IDLE,
+                errorMessage = null
+            )
+        }
+    }
+
+    fun setEspBleScanning(scanning: Boolean) {
+        _wifiProvision.update {
+            it.copy(
+                isScanningBle = scanning,
+                bleDevices = if (scanning) emptyList() else it.bleDevices,
+                errorMessage = if (scanning) null else it.errorMessage
+            )
+        }
+    }
+
+    fun onEspBleDeviceFound(item: EspBleDeviceItem) {
+        _wifiProvision.update { state ->
+            val filtered = state.bleDevices.filterNot { it.macAddress == item.macAddress }
+            val updated = (filtered + item).sortedWith(
+                compareByDescending<EspBleDeviceItem> { it.rssi ?: Int.MIN_VALUE }
+                    .thenBy { it.name.lowercase() }
+            )
+            state.copy(bleDevices = updated)
+        }
+    }
+
+    fun setEspConnecting(deviceName: String, deviceId: String) {
+        _wifiProvision.update {
+            it.copy(
+                isScanningBle = false,
+                isConnecting = true,
+                connectingStageMessage = "正在初始化设备连接...",
+                connectedDeviceName = deviceName,
+                connectedDeviceId = deviceId,
+                errorMessage = null
+            )
+        }
+    }
+
+    fun updateEspConnectingStage(stage: String) {
+        _wifiProvision.update {
+            it.copy(connectingStageMessage = stage)
+        }
+    }
+
+    fun onEspDeviceConnected(protoInfo: EspProtoVerInfo = EspProtoVerInfo()) {
+        _wifiProvision.update { state ->
+            val resolvedUid = protoInfo.istUid
+            val resolvedVendor = protoInfo.istVendor.ifBlank { IST_VENDOR_NAME }
+            state.copy(
+                isConnecting = false,
+                isScanningBle = false,
+                connectingStageMessage = "",
+                step = WifiProvisionStep.WIFI_CONFIG,
+                espWifiList = emptyList(),
+                protoVerInfo = protoInfo,
+                connectedUid = resolvedUid,
+                connectedVendor = resolvedVendor,
+                errorMessage = null
+            )
+        }
+    }
+
+    fun onEspConnectionFailed(message: String) {
+        _wifiProvision.update {
+            it.copy(
+                isScanningBle = false,
+                isConnecting = false,
+                connectingStageMessage = "",
+                errorMessage = message
+            )
+        }
+    }
+
+    fun onEspDeviceDisconnected() {
+        _wifiProvision.update { state ->
+            if (state.step == WifiProvisionStep.WIFI_CONFIG && !state.isProvisioning) {
+                state.copy(
+                    isScanningDeviceWifi = false,
+                    errorMessage = "与 ESP 设备连接已断开，请返回上一步重新连接"
+                )
+            } else {
+                state.copy(
+                    isConnecting = false,
+                    connectingStageMessage = "",
+                    isScanningDeviceWifi = false
+                )
+            }
+        }
+    }
+
+    fun setEspDeviceWifiScanning(scanning: Boolean) {
+        _wifiProvision.update {
+            it.copy(
+                isScanningDeviceWifi = scanning,
+                errorMessage = if (scanning) null else it.errorMessage
+            )
+        }
+    }
+
+    fun onEspWifiListReceived(networks: List<EspWifiApItem>) {
+        _wifiProvision.update {
+            it.copy(
+                isScanningDeviceWifi = false,
+                espWifiList = networks
+            )
+        }
+    }
+
+    fun onEspWifiScanFailed(message: String) {
+        _wifiProvision.update {
+            it.copy(
+                isScanningDeviceWifi = false,
+                errorMessage = message
+            )
+        }
+    }
+
+    fun updateEspTargetSsid(ssid: String) {
+        _wifiProvision.update {
+            it.copy(targetSsid = ssid, ssidError = null, errorMessage = null)
+        }
+    }
+
+    fun updateEspTargetPassword(password: String) {
+        _wifiProvision.update {
+            it.copy(targetPassword = password, passwordError = null, errorMessage = null)
+        }
+    }
+
+    fun prepareEspWifiProvision(): Boolean {
+        val state = _wifiProvision.value
+        val trimmedSsid = state.targetSsid.trim()
+        var ssidErr: String? = null
+        var pwdErr: String? = null
+
+        if (trimmedSsid.isEmpty()) {
+            ssidErr = "请选择或输入目标 Wi-Fi 名称 (SSID)"
+        }
+        if (state.targetPassword.isNotEmpty() && state.targetPassword.length < 8) {
+            pwdErr = "Wi-Fi 密码至少需要 8 位字符（无密码开放网络可留空）"
+        }
+
+        if (ssidErr != null || pwdErr != null) {
+            _wifiProvision.update {
+                it.copy(ssidError = ssidErr, passwordError = pwdErr)
+            }
+            return false
+        }
+
+        _wifiProvision.update {
+            it.copy(
+                targetSsid = trimmedSsid,
+                ssidError = null,
+                passwordError = null,
+                isProvisioning = true,
+                provisionPhase = EspProvisionPhase.HANDSHAKING_SEC2,
+                errorMessage = null
+            )
+        }
+        return true
+    }
+
+    fun onEspProvisionProgress(phase: EspProvisionPhase) {
+        _wifiProvision.update {
+            it.copy(provisionPhase = phase)
+        }
+    }
+
+    fun onEspProvisionSuccess() {
+        val state = _wifiProvision.value
+        if (state.step != WifiProvisionStep.WIFI_CONFIG) return
+
+        val now = System.currentTimeMillis()
+        val trimmedSsid = state.targetSsid.trim()
+        val rawName = state.connectedDeviceName.ifBlank {
+            state.softApSsid.ifBlank { "ESP32 设备" }
+        }
+        val finalDeviceName = state.deviceAlias.trim().ifEmpty { rawName }
+        val effectiveUid = state.connectedUid
+        val deviceUidKey = state.connectedDeviceId.ifBlank {
+            effectiveUid.ifBlank { "ESP:$rawName" }
+        }
+        val logUid = effectiveUid.ifBlank { deviceUidKey }
+        val vendorName = state.connectedVendor.ifBlank { IST_VENDOR_NAME }
+
+        val existing = _devices.value.firstOrNull {
+            it.uid.equals(deviceUidKey, ignoreCase = true) ||
+                (effectiveUid.isNotEmpty() && it.uid.replace(":", "").equals(effectiveUid, ignoreCase = true))
+        }
+        val savedDevice: BoundDevice
+        val updatedDevices: List<BoundDevice>
+
+        if (existing != null) {
+            savedDevice = existing.copy(
+                name = finalDeviceName,
+                status = ProvisionStatus.PROVISIONED,
+                wifiSsid = trimmedSsid,
+                wifiPassword = state.targetPassword,
+                provisionedAt = now
+            )
+            updatedDevices = _devices.value.map { item ->
+                if (item.id == existing.id) savedDevice else item
+            }
+        } else {
+            savedDevice = BoundDevice(
+                id = UUID.randomUUID().toString(),
+                uid = deviceUidKey,
+                name = finalDeviceName,
+                boundAt = now,
+                status = ProvisionStatus.PROVISIONED,
+                wifiSsid = trimmedSsid,
+                wifiPassword = state.targetPassword,
+                provisionedAt = now
+            )
+            updatedDevices = listOf(savedDevice) + _devices.value
+        }
+
+        _devices.value = updatedDevices
+        repository.saveDevices(updatedDevices)
+
+        // Note: Logs strictly exclude Sec2 username, PoP, and session keys
+        val (logHex, logAscii) = EspProvisionHelper.buildLogHexAndAscii(
+            transport = state.transport,
+            security = state.security,
+            deviceId = deviceUidKey,
+            ssid = trimmedSsid,
+            password = state.targetPassword,
+            uid = logUid,
+            vendor = vendorName
+        )
+        appendLog(
+            NfcLogEntry(
+                id = UUID.randomUUID().toString(),
+                timestamp = now,
+                type = NfcLogType.WRITE_WIFI,
+                uid = logUid,
+                deviceName = finalDeviceName,
+                summary = "[${state.transport.shortLabel}] 无线配网写入 Wi-Fi「$trimmedSsid」成功 (${state.security.label})",
+                payload = "ESP_${state.transport.shortLabel} | SSID=$trimmedSsid | UID=$logUid | VENDOR=$vendorName",
+                byteCount = trimmedSsid.toByteArray().size + state.targetPassword.toByteArray().size,
+                isSuccess = true,
+                hexData = logHex,
+                asciiData = logAscii
+            )
+        )
+
+        _wifiProvision.update {
+            it.copy(
+                step = WifiProvisionStep.SUCCESS,
+                isProvisioning = false,
+                provisionPhase = EspProvisionPhase.COMPLETED,
+                savedDevice = savedDevice,
+                errorMessage = null
+            )
+        }
+        _snackbarMessage.value = "已完成 ${state.transport.shortLabel} 无线配网「$finalDeviceName」"
+    }
+
+    fun onEspProvisionFailed(message: String) {
+        val state = _wifiProvision.value
+        val now = System.currentTimeMillis()
+        val effectiveUid = state.connectedUid
+        val deviceUidKey = effectiveUid.ifBlank {
+            state.connectedDeviceId.ifBlank { state.connectedDeviceName.ifBlank { null } }
+        }
+        val vendorName = state.connectedVendor.ifBlank { IST_VENDOR_NAME }
+        // Note: Logs strictly exclude Sec2 username, PoP, and session keys
+        val (errHex, errAscii) = EspProvisionHelper.buildLogHexAndAscii(
+            transport = state.transport,
+            security = state.security,
+            deviceId = deviceUidKey ?: "UNKNOWN",
+            ssid = state.targetSsid.trim(),
+            password = state.targetPassword,
+            uid = deviceUidKey.orEmpty(),
+            vendor = vendorName
+        )
+        appendLog(
+            NfcLogEntry(
+                id = UUID.randomUUID().toString(),
+                timestamp = now,
+                type = NfcLogType.ERROR,
+                uid = deviceUidKey,
+                deviceName = state.deviceAlias.trim().ifEmpty { state.connectedDeviceName.ifBlank { null } },
+                summary = "[${state.transport.shortLabel}] 无线配网失败：$message",
+                payload = "SSID=${state.targetSsid.trim()} | VENDOR=$vendorName",
+                isSuccess = false,
+                hexData = errHex,
+                asciiData = errAscii
+            )
+        )
+        _wifiProvision.update {
+            it.copy(
+                isProvisioning = false,
+                provisionPhase = EspProvisionPhase.IDLE,
+                errorMessage = message
+            )
+        }
+    }
+
+    fun clearEspError() {
+        _wifiProvision.update { it.copy(errorMessage = null) }
+    }
+
+    fun resetEspProvisionFlow() {
+        _wifiProvision.update { state ->
+            WifiProvisionState(
+                transport = state.transport,
+                security = state.security,
+                blePrefix = state.blePrefix,
+                username = state.username,
+                pop = state.pop,
+                targetSsid = state.targetSsid,
+                targetPassword = state.targetPassword,
+                step = WifiProvisionStep.SETUP
+            )
         }
     }
 

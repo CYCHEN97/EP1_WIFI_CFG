@@ -34,6 +34,7 @@ import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Nfc
+import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.WarningAmber
@@ -79,6 +80,7 @@ import com.example.model.NdefPayloadFormat
 import com.example.model.NfcAvailability
 import com.example.model.PayloadBuilder
 import com.example.model.ProvisionDialogState
+import com.example.model.ProvisionQrParser
 import com.example.model.ProvisionStep
 import com.example.model.WifiScanState
 import com.example.nfc.NfcClearResult
@@ -111,6 +113,7 @@ fun ProvisionDeviceDialog(
     nfcAvailability: NfcAvailability,
     onSsidChange: (String) -> Unit,
     onPasswordChange: (String) -> Unit,
+    onQrWifiImported: (ssid: String, password: String) -> Unit,
     onFormatChange: (NdefPayloadFormat) -> Unit,
     onStartWriteTap: () -> Unit,
     onStartClearTap: () -> Unit,
@@ -130,6 +133,7 @@ fun ProvisionDeviceDialog(
     var wifiScanState by remember(device.id) { mutableStateOf(WifiScanState()) }
     var wifiScanTrigger by remember(device.id) { mutableIntStateOf(0) }
     var showAllWifiPicker by remember(device.id) { mutableStateOf(false) }
+    var showWifiQrScanner by remember(device.id) { mutableStateOf(false) }
 
     val wifiPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
@@ -328,6 +332,38 @@ fun ProvisionDeviceDialog(
                     ) {
                         when (state.step) {
                             ProvisionStep.FORM -> {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "Wi-Fi 网络配置",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = InkBlack
+                                    )
+                                    OutlinedButton(
+                                        onClick = { showWifiQrScanner = true },
+                                        border = BorderStroke(1.dp, TechBlueBorder),
+                                        colors = ButtonDefaults.outlinedButtonColors(
+                                            containerColor = TechBlueContainer,
+                                            contentColor = TechBlue
+                                        ),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                        modifier = Modifier
+                                            .height(36.dp)
+                                            .testTag("provision_dialog_scan_qr_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.QrCodeScanner,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("扫码导入", style = MaterialTheme.typography.labelMedium)
+                                    }
+                                }
+
                                 OutlinedTextField(
                                     value = state.ssid,
                                     onValueChange = onSsidChange,
@@ -882,6 +918,26 @@ fun ProvisionDeviceDialog(
             },
             onRescanClick = { wifiScanTrigger++ },
             onDismiss = { showAllWifiPicker = false }
+        )
+    }
+
+    if (showWifiQrScanner && state.step == ProvisionStep.FORM) {
+        QrScannerDialog(
+            title = "扫码导入 Wi-Fi 凭证",
+            subtitle = "支持 WIFI:T:WPA;S:... 标准码及 JSON Wi-Fi 二维码",
+            manualPlaceholder = "WIFI:T:WPA;S:IST_Office;P:12345678;;",
+            onValidateAndConsume = { raw ->
+                ProvisionQrParser.parseWifiCredentials(raw).fold(
+                    onSuccess = { wifi ->
+                        onQrWifiImported(wifi.ssid, wifi.password)
+                        null
+                    },
+                    onFailure = { err ->
+                        err.localizedMessage ?: "未识别为有效的 Wi-Fi 二维码"
+                    }
+                )
+            },
+            onDismiss = { showWifiQrScanner = false }
         )
     }
 }

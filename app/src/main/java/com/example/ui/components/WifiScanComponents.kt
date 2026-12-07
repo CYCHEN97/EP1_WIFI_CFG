@@ -234,7 +234,12 @@ fun WifiAutoScanSection(
     onRescanClick: () -> Unit,
     onRequestPermission: () -> Unit,
     onOpenWifiSettings: () -> Unit,
-    onOpenLocationSettings: () -> Unit
+    onOpenLocationSettings: () -> Unit,
+    scanningTitle: String = "正在扫描附近 Wi-Fi...",
+    readyTitlePrefix: String = "附近 Wi-Fi",
+    idleTitle: String = "自动扫描 Wi-Fi",
+    emptyIdleMessage: String = "暂未发现附近 Wi-Fi，可点击刷新或直接手动输入",
+    sectionTag: String = "wifi_auto_scan_section"
 ) {
     val topNetworks = remember(scanState.networks) {
         scanState.networks.take(5)
@@ -246,7 +251,7 @@ fun WifiAutoScanSection(
         border = BorderStroke(1.dp, SubtleBorder),
         modifier = Modifier
             .fillMaxWidth()
-            .testTag("wifi_auto_scan_section")
+            .testTag(sectionTag)
     ) {
         Column(
             modifier = Modifier
@@ -272,9 +277,9 @@ fun WifiAutoScanSection(
                     )
                     Text(
                         text = when (scanState.status) {
-                            WifiScanStatus.SCANNING -> "正在扫描附近 Wi-Fi..."
-                            WifiScanStatus.READY -> "附近 Wi-Fi (${scanState.networks.size})"
-                            else -> "自动扫描 Wi-Fi"
+                            WifiScanStatus.SCANNING -> scanningTitle
+                            WifiScanStatus.READY -> "$readyTitlePrefix (${scanState.networks.size})"
+                            else -> idleTitle
                         },
                         style = MaterialTheme.typography.labelLarge,
                         color = InkBlack,
@@ -441,9 +446,9 @@ fun WifiAutoScanSection(
                     if (topNetworks.isEmpty()) {
                         Text(
                             text = if (scanState.status == WifiScanStatus.SCANNING) {
-                                "正在搜索周边无线网络..."
+                                scanningTitle
                             } else {
-                                "暂未发现附近 Wi-Fi，可点击刷新或直接手动输入"
+                                emptyIdleMessage
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MutedInk
@@ -506,7 +511,8 @@ fun WifiPickerDialog(
     selectedSsid: String,
     onSelectNetwork: (ScannedWifiNetwork) -> Unit,
     onRescanClick: () -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    titlePrefix: String = "选择附近 Wi-Fi"
 ) {
     var query by remember { mutableStateOf("") }
     var bandFilter by remember { mutableStateOf("ALL") }
@@ -557,7 +563,7 @@ fun WifiPickerDialog(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "选择附近 Wi-Fi (${scanState.networks.size})",
+                                text = "$titlePrefix (${scanState.networks.size})",
                                 style = MaterialTheme.typography.titleMedium,
                                 color = InkBlack
                             )

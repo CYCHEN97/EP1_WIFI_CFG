@@ -1,5 +1,6 @@
 package com.example.model
 
+import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -10,6 +11,7 @@ const val IST_VENDOR_NAME = "IST"
 enum class AppTab(val label: String) {
     DEVICES("设备列表"),
     QUICK_PROVISION("一键配网"),
+    WIFI_PROVISION("WiFi配网"),
     READ_TAG("读卡调试"),
     LOGS("读写日志"),
     GUIDE("调试说明")
@@ -329,4 +331,475 @@ data class TagInspectorState(
     val lastResult: TagInspectResult? = null,
     val lastClearMessage: String? = null,
     val lastError: String? = null
+)
+
+// --- Espressif Wi-Fi / BLE Provisioning Models (Reference: espressif/esp-idf-provisioning-android) ---
+
+enum class EspTransportMode(val label: String, val shortLabel: String) {
+    BLE("BLE 蓝牙配网", "BLE"),
+    SOFTAP("SoftAP 热点配网", "SoftAP")
+}
+
+enum class EspSecurityMode(val label: String, val description: String) {
+    SEC_0("Security 0", "无加密通道（调试用途）"),
+    SEC_1("Security 1", "Curve25519 + AES-CTR + PoP 校验"),
+    SEC_2("Security 2", "SRP6a + AES-256-GCM + 用户名/PoP 校验（当前固件默认）")
+}
+
+enum class WifiProvisionStep {
+    SETUP,
+    SCAN_AND_CONNECT,
+    WIFI_CONFIG,
+    SUCCESS
+}
+
+enum class EspProvisionPhase(val label: String, val progressFraction: Float) {
+    IDLE("待下发", 0f),
+    CONNECTING_SOFTAP("正在连接设备热点并绑定进程网络...", 0.16f),
+    READING_PROTO_VER("正在读取设备 /proto-ver 版本与 IST 身份信息...", 0.30f),
+    RESETTING_STATE("正在重置设备配网状态（清理上次失败状态）...", 0.38f),
+    HANDSHAKING_SEC2("正在执行 Sec2 (SRP6a + AES-256-GCM) 安全握手...", 0.48f),
+    SENDING_CONFIG("正在下发 Wi-Fi 凭证与 UID/Vendor/TS 校验字段...", 0.66f),
+    APPLYING_CONFIG("设备已通过身份校验，正在应用配置并连接路由器...", 0.80f),
+    VERIFYING_STATUS("正在轮询设备入网状态（屏幕稍后自动刷新）...", 0.90f),
+    RESTORING_NETWORK("配网已确认成功，正在断开热点并恢复手机网络...", 0.96f),
+    COMPLETED("配网成功", 1f)
+}
+
+object EspProvisionCredentialsProvider {
+    const val DEV_USERNAME = "wifiprov"
+    const val DEV_POP = "abcd1234"
+    const val DEV_DEFAULT_UID = "1D557AD1030010"
+
+    /**
+     * Single entry point for Sec2 / Sec1 device credentials.
+     * In DEV_MODE, empty credentials fall back to fixed聯调 defaults (wifiprov / abcd1234).
+     * In production (per-device QR), scanned credentials override dev defaults directly.
+     */
+    fun resolveCredentials(
+        securityMode: EspSecurityMode,
+        inputUsername: String,
+        inputPop: String
+    ): Pair<String, String> {
+        return when (securityMode) {
+            EspSecurityMode.SEC_0 -> "" to ""
+            EspSecurityMode.SEC_1 -> "" to inputPop.ifBlank { DEV_POP }
+            EspSecurityMode.SEC_2 -> {
+                val user = inputUsername.trim().ifEmpty { DEV_USERNAME }
+                val pop = inputPop.ifEmpty { DEV_POP }
+                user to pop
+            }
+        }
+    }
+
+    fun normalizeUid(rawUid: String?): String {
+        return rawUid.orEmpty()
+            .trim()
+            .replace(":", "")
+            .replace("-", "")
+            .uppercase()
+    }
+}
+
+data class EspProtoVerInfo(
+    val rawJson: String = "",
+    val provVer: String = "",
+    val secVer: Int? = null,
+    val secPatchVer: Int? = null,
+    val capabilities: List<String> = emptyList(),
+    val istUid: String = "",
+    val istVendor: String = ""
+)
+
+object EspProtoVerParser {
+    fun parse(rawJson: String?): EspProtoVerInfo {
+        val trimmed = rawJson?.trim().orEmpty()
+        if (trimmed.isEmpty() || !trimmed.startsWith("{")) {
+            return EspProtoVerInfo(rawJson = trimmed)
+        }
+        return runCatching {
+            val root = JSONObject(trimmed)
+            val provObj = root.optJSONObject("prov")
+            val provVer = provObj?.optString("ver", "").orEmpty().trim()
+            val secVer = if (provObj != null && provObj.has("sec_ver")) provObj.optInt("sec_ver") else null
+            val secPatchVer = if (provObj != null && provObj.has("sec_patch_ver")) provObj.optInt("sec_patch_ver") else null
+            val capList = buildList {
+                val capArray = provObj?.optJSONArray("cap")
+                if (capArray != null) {
+                    for (i in 0 until capArray.length()) {
+                        val item = capArray.optString(i, "").trim()
+                        if (item.isNotEmpty()) add(item)
+                    }
+                }
+            }
+
+            val istObj = root.optJSONObject("ist")
+            val istCapArray = istObj?.optJSONArray("cap")
+            val istUidRaw = istCapArray?.optString(0, "").orEmpty()
+                .ifBlank { istObj?.optString("uid", "").orEmpty() }
+            val istVendorRaw = istCapArray?.optString(1, "").orEmpty().trim()
+                .ifBlank { istObj?.optString("vendor", "").orEmpty().trim() }
+
+            EspProtoVerInfo(
+                rawJson = trimmed,
+                provVer = provVer,
+                secVer = secVer,
+                secPatchVer = secPatchVer,
+                capabilities = capList,
+                istUid = EspProvisionCredentialsProvider.normalizeUid(istUidRaw),
+                istVendor = istVendorRaw
+            )
+        }.getOrElse {
+            EspProtoVerInfo(rawJson = trimmed)
+        }
+    }
+}
+
+data class EspBleDeviceItem(
+    val name: String,
+    val macAddress: String,
+    val primaryServiceUuid: String,
+    val rssi: Int? = null
+)
+
+data class EspWifiApItem(
+    val ssid: String,
+    val rssi: Int,
+    val securityCode: Int,
+    val securityLabel: String,
+    val isSecured: Boolean
+)
+
+data class EspQrConfig(
+    val deviceName: String,
+    val pop: String,
+    val transport: EspTransportMode,
+    val softApPassword: String = "",
+    val security: EspSecurityMode? = null,
+    val username: String = "",
+    val deviceAlias: String = "",
+    val targetSsid: String = "",
+    val targetPassword: String = "",
+    val uid: String = "",
+    val vendor: String = "",
+    val validationWarnings: List<String> = emptyList()
+)
+
+sealed interface ParsedProvisionQr {
+    data class EspProvisioning(val config: EspQrConfig) : ParsedProvisionQr
+    data class WifiCredentials(
+        val ssid: String,
+        val password: String,
+        val authType: String = "WPA",
+        val vendor: String? = null,
+        val deviceName: String? = null
+    ) : ParsedProvisionQr
+}
+
+object EspQrPayloadParser {
+    val STANDARD_PROV_SSID_REGEX = Regex("^PROV_[0-9A-F]{6}$")
+
+    fun isStandardProvName(name: String): Boolean {
+        return STANDARD_PROV_SSID_REGEX.matches(name.trim())
+    }
+
+    fun parse(rawJson: String): Result<EspQrConfig> {
+        val trimmed = rawJson.trim()
+        if (trimmed.isEmpty()) {
+            return Result.failure(IllegalArgumentException("请输入 ESP 配网二维码内容"))
+        }
+        return runCatching {
+            val obj = JSONObject(trimmed)
+            val name = listOf("name", "deviceName", "ble_name")
+                .firstNotNullOfOrNull { key -> obj.optString(key, "").trim().takeIf { it.isNotEmpty() } }
+                ?: throw IllegalArgumentException("二维码 JSON 缺少设备名称字段 name")
+
+            val transportRaw = obj.optString("transport", "softap").trim().lowercase()
+            val transport = when (transportRaw) {
+                "ble", "bluetooth" -> EspTransportMode.BLE
+                "softap", "wifi", "ap" -> EspTransportMode.SOFTAP
+                else -> EspTransportMode.SOFTAP
+            }
+            val pop = obj.optString("pop", "")
+            val softApPassword = obj.optString("password", "")
+            val username = obj.optString("username", "")
+            val alias = obj.optString("alias", "").trim().ifEmpty {
+                obj.optString("deviceAlias", "").trim()
+            }
+            val targetSsid = obj.optString("targetSsid", "").trim().ifEmpty {
+                obj.optString("ssid", "").trim()
+            }
+            val targetPassword = obj.optString("targetPassword", "").ifEmpty {
+                obj.optString("wifiPassword", "")
+            }
+            val uid = EspProvisionCredentialsProvider.normalizeUid(obj.optString("uid", ""))
+            val vendor = obj.optString("vendor", "").trim()
+
+            // Per official Android SDK & firmware spec (§1 / §2.1): missing `security` defaults to SECURITY_2
+            val security = if (obj.has("security")) {
+                val rawSec = obj.opt("security")?.toString()?.trim()?.lowercase()
+                when (rawSec) {
+                    "0", "sec0", "sec_0" -> EspSecurityMode.SEC_0
+                    "1", "sec1", "sec_1" -> EspSecurityMode.SEC_1
+                    else -> EspSecurityMode.SEC_2
+                }
+            } else {
+                EspSecurityMode.SEC_2
+            }
+
+            val warnings = buildList {
+                if (transportRaw != "softap" && transportRaw != "ble") {
+                    add("transport 字段「$transportRaw」非标准值，已按 ${transport.shortLabel} 处理")
+                }
+                if (!isStandardProvName(name)) {
+                    add("设备名称「$name」不符合标准命名格式 ^PROV_[0-9A-F]{6}$")
+                }
+                if (security == EspSecurityMode.SEC_2 && username.isBlank()) {
+                    add("二维码未提供 Sec2 username，将回退默认联调凭据「${EspProvisionCredentialsProvider.DEV_USERNAME}」")
+                }
+                if (security != EspSecurityMode.SEC_0 && pop.isBlank()) {
+                    add("二维码未提供 PoP 校验码，将回退默认联调凭据")
+                }
+            }
+
+            EspQrConfig(
+                deviceName = name,
+                pop = pop,
+                transport = transport,
+                softApPassword = softApPassword,
+                security = security,
+                username = username,
+                deviceAlias = alias,
+                targetSsid = targetSsid,
+                targetPassword = targetPassword,
+                uid = uid,
+                vendor = vendor,
+                validationWarnings = warnings
+            )
+        }
+    }
+}
+
+object ProvisionQrParser {
+    fun parseAny(rawText: String): Result<ParsedProvisionQr> {
+        val trimmed = rawText.trim()
+        if (trimmed.isEmpty()) {
+            return Result.failure(IllegalArgumentException("二维码内容为空"))
+        }
+
+        if (trimmed.startsWith("WIFI:", ignoreCase = true)) {
+            return parseStandardWifiQr(trimmed)
+        }
+
+        if (trimmed.startsWith("{")) {
+            return runCatching {
+                val obj = JSONObject(trimmed)
+                val hasEspName = obj.optString("name", "").trim().isNotEmpty() ||
+                    obj.optString("ble_name", "").trim().isNotEmpty()
+                val hasEspSignal = obj.has("transport") ||
+                    obj.has("pop") ||
+                    obj.has("ver") ||
+                    obj.has("security") ||
+                    hasEspName
+                val ssid = obj.optString("ssid", "").trim()
+
+                if (hasEspName || (hasEspSignal && ssid.isEmpty())) {
+                    ParsedProvisionQr.EspProvisioning(EspQrPayloadParser.parse(trimmed).getOrThrow())
+                } else if (ssid.isNotEmpty()) {
+                    val password = obj.optString("password", "").ifEmpty {
+                        obj.optString("pwd", "").ifEmpty {
+                            obj.optString("pass", "").ifEmpty {
+                                obj.optString("wifiPassword", "")
+                            }
+                        }
+                    }
+                    val vendor = obj.optString("vendor", "").trim().ifEmpty { null }
+                    val deviceName = obj.optString("deviceName", "").trim().ifEmpty {
+                        obj.optString("alias", "").trim().ifEmpty { null }
+                    }
+                    ParsedProvisionQr.WifiCredentials(
+                        ssid = ssid,
+                        password = password,
+                        authType = if (password.isEmpty()) "nopass" else "WPA",
+                        vendor = vendor,
+                        deviceName = deviceName
+                    )
+                } else {
+                    throw IllegalArgumentException("JSON 中未包含可识别的 name 或 ssid 配网字段")
+                }
+            }
+        }
+
+        if (trimmed.contains("SSID=", ignoreCase = true)) {
+            return parseKeyValueWifi(trimmed)
+        }
+
+        return Result.failure(
+            IllegalArgumentException("未识别的二维码格式（支持 ESP-IDF JSON、WIFI: 标准码及 SSID 键值码）")
+        )
+    }
+
+    fun parseWifiCredentials(rawText: String): Result<ParsedProvisionQr.WifiCredentials> {
+        return parseAny(rawText).mapCatching { parsed ->
+            when (parsed) {
+                is ParsedProvisionQr.WifiCredentials -> parsed
+                is ParsedProvisionQr.EspProvisioning -> {
+                    if (parsed.config.targetSsid.isNotEmpty()) {
+                        ParsedProvisionQr.WifiCredentials(
+                            ssid = parsed.config.targetSsid,
+                            password = parsed.config.targetPassword,
+                            deviceName = parsed.config.deviceAlias.ifBlank { parsed.config.deviceName }
+                        )
+                    } else if (parsed.config.transport == EspTransportMode.SOFTAP) {
+                        ParsedProvisionQr.WifiCredentials(
+                            ssid = parsed.config.deviceName,
+                            password = parsed.config.softApPassword,
+                            deviceName = parsed.config.deviceAlias.ifBlank { parsed.config.deviceName }
+                        )
+                    } else {
+                        throw IllegalArgumentException(
+                            "该二维码为 ESP 蓝牙设备码「${parsed.config.deviceName}」，不含目标路由器 Wi-Fi 信息"
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun parseStandardWifiQr(raw: String): Result<ParsedProvisionQr.WifiCredentials> = runCatching {
+        val body = raw.substring(5) // strip "WIFI:"
+        val tokens = splitEscaped(body, ';')
+        var ssid = ""
+        var password = ""
+        var authType = "WPA"
+        var vendor: String? = null
+
+        for (token in tokens) {
+            if (token.isEmpty()) continue
+            val colonIdx = token.indexOf(':')
+            if (colonIdx <= 0) continue
+            val key = token.substring(0, colonIdx).trim().uppercase()
+            val rawVal = token.substring(colonIdx + 1)
+            val value = unescapeWifiQrValue(rawVal)
+            when (key) {
+                "S" -> ssid = value
+                "P" -> password = value
+                "T" -> authType = value.ifBlank { "WPA" }
+                "V" -> vendor = value.ifBlank { null }
+            }
+        }
+
+        if (ssid.isBlank()) {
+            throw IllegalArgumentException("WIFI 二维码缺少网络名称 S 字段")
+        }
+        val normalizedPwd = if (authType.equals("nopass", ignoreCase = true)) "" else password
+        ParsedProvisionQr.WifiCredentials(
+            ssid = ssid,
+            password = normalizedPwd,
+            authType = authType,
+            vendor = vendor
+        )
+    }
+
+    private fun parseKeyValueWifi(raw: String): Result<ParsedProvisionQr.WifiCredentials> = runCatching {
+        val parts = raw.split(';', '\n')
+        var ssid = ""
+        var password = ""
+        var vendor: String? = null
+        var deviceName: String? = null
+
+        for (part in parts) {
+            val idx = part.indexOf('=')
+            if (idx <= 0) continue
+            val key = part.substring(0, idx).trim().uppercase()
+            val value = part.substring(idx + 1).trim()
+            when (key) {
+                "SSID", "S" -> ssid = value
+                "PWD", "PASS", "PASSWORD", "P" -> password = value
+                "VENDOR", "V" -> vendor = value.ifEmpty { null }
+                "NAME", "DEVICE", "DEVICENAME" -> deviceName = value.ifEmpty { null }
+            }
+        }
+        if (ssid.isBlank()) {
+            throw IllegalArgumentException("键值二维码缺少 SSID= 字段")
+        }
+        ParsedProvisionQr.WifiCredentials(
+            ssid = ssid,
+            password = password,
+            authType = if (password.isEmpty()) "nopass" else "WPA",
+            vendor = vendor,
+            deviceName = deviceName
+        )
+    }
+
+    private fun splitEscaped(input: String, delimiter: Char): List<String> {
+        val out = mutableListOf<String>()
+        val current = StringBuilder()
+        var escaping = false
+        for (ch in input) {
+            if (escaping) {
+                current.append('\\').append(ch)
+                escaping = false
+            } else if (ch == '\\') {
+                escaping = true
+            } else if (ch == delimiter) {
+                out.add(current.toString())
+                current.setLength(0)
+            } else {
+                current.append(ch)
+            }
+        }
+        if (escaping) current.append('\\')
+        if (current.isNotEmpty()) out.add(current.toString())
+        return out
+    }
+
+    private fun unescapeWifiQrValue(value: String): String {
+        val sb = StringBuilder(value.length)
+        var i = 0
+        while (i < value.length) {
+            val ch = value[i]
+            if (ch == '\\' && i + 1 < value.length) {
+                sb.append(value[i + 1])
+                i += 2
+            } else {
+                sb.append(ch)
+                i++
+            }
+        }
+        return sb.toString()
+    }
+}
+
+data class WifiProvisionState(
+    val transport: EspTransportMode = EspTransportMode.SOFTAP,
+    val security: EspSecurityMode = EspSecurityMode.SEC_2,
+    val deviceAlias: String = "",
+    val blePrefix: String = "PROV_",
+    val softApSsid: String = "",
+    val softApPassword: String = "",
+    val softApSuffixFilter: String = "",
+    val username: String = EspProvisionCredentialsProvider.DEV_USERNAME,
+    val pop: String = EspProvisionCredentialsProvider.DEV_POP,
+    val qrWarnings: List<String> = emptyList(),
+    val step: WifiProvisionStep = WifiProvisionStep.SETUP,
+    val isScanningBle: Boolean = false,
+    val bleDevices: List<EspBleDeviceItem> = emptyList(),
+    val isConnecting: Boolean = false,
+    val connectingStageMessage: String = "",
+    val connectedDeviceName: String = "",
+    val connectedDeviceId: String = "",
+    val connectedUid: String = "",
+    val connectedVendor: String = IST_VENDOR_NAME,
+    val protoVerInfo: EspProtoVerInfo? = null,
+    val isScanningDeviceWifi: Boolean = false,
+    val espWifiList: List<EspWifiApItem> = emptyList(),
+    val targetSsid: String = "",
+    val targetPassword: String = "",
+    val ssidError: String? = null,
+    val passwordError: String? = null,
+    val isProvisioning: Boolean = false,
+    val provisionPhase: EspProvisionPhase = EspProvisionPhase.IDLE,
+    val errorMessage: String? = null,
+    val savedDevice: BoundDevice? = null
 )

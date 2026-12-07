@@ -173,6 +173,42 @@ object WifiScannerHelper {
         )
     }
 
+    private val STANDARD_PROV_SSID_REGEX = Regex("^PROV_[0-9A-F]{6}$")
+
+    fun isStandardProvSoftApSsid(ssid: String): Boolean {
+        return STANDARD_PROV_SSID_REGEX.matches(ssid.trim())
+    }
+
+    fun isLikelySoftApSsid(ssid: String): Boolean {
+        val trimmed = ssid.trim()
+        val upper = trimmed.uppercase()
+        if (upper.isEmpty()) return false
+        return isStandardProvSoftApSsid(trimmed) ||
+            upper.startsWith("PROV_") ||
+            upper.startsWith("PROV-") ||
+            upper.startsWith("ESP_") ||
+            upper.startsWith("ESP-") ||
+            upper.startsWith("IST_") ||
+            upper.startsWith("IST-") ||
+            upper.contains("SOFTAP")
+    }
+
+    fun prioritizeSoftApNetworks(
+        entries: List<ScannedWifiNetwork>,
+        suffixFilter: String = ""
+    ): List<ScannedWifiNetwork> {
+        val normalizedSuffix = suffixFilter.trim().uppercase()
+        return entries.sortedWith(
+            compareByDescending<ScannedWifiNetwork> {
+                normalizedSuffix.isNotEmpty() && it.ssid.trim().uppercase().endsWith(normalizedSuffix)
+            }
+                .thenByDescending { isStandardProvSoftApSsid(it.ssid) }
+                .thenByDescending { isLikelySoftApSsid(it.ssid) }
+                .thenByDescending { it.rssi }
+                .thenBy { it.ssid.lowercase() }
+        )
+    }
+
     fun parseSecurity(capabilities: String?): Pair<Boolean, String> {
         val caps = capabilities.orEmpty().uppercase()
         return when {

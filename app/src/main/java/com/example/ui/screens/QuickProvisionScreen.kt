@@ -36,6 +36,7 @@ import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.Nfc
+import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.WarningAmber
@@ -84,6 +85,7 @@ import com.example.model.IST_VENDOR_NAME
 import com.example.model.NdefPayloadFormat
 import com.example.model.NfcAvailability
 import com.example.model.PayloadBuilder
+import com.example.model.ProvisionQrParser
 import com.example.model.QuickProvisionState
 import com.example.model.QuickProvisionStep
 import com.example.model.WifiScanState
@@ -91,6 +93,7 @@ import com.example.nfc.NfcHelper
 import com.example.nfc.NfcWriteResult
 import com.example.ui.components.DetailRow
 import com.example.ui.components.ErrorBanner
+import com.example.ui.components.QrScannerDialog
 import com.example.ui.components.WaitingWritePulseCard
 import com.example.ui.components.WifiAutoScanSection
 import com.example.ui.components.WifiPickerDialog
@@ -131,6 +134,7 @@ fun QuickProvisionScreen(
     onNameChange: (String) -> Unit,
     onSsidChange: (String) -> Unit,
     onPasswordChange: (String) -> Unit,
+    onQrWifiImported: (ssid: String, password: String, deviceName: String?) -> Unit,
     onFormatChange: (NdefPayloadFormat) -> Unit,
     onOverwriteChange: (Boolean) -> Unit,
     onStartTap: () -> Unit,
@@ -154,6 +158,7 @@ fun QuickProvisionScreen(
     var wifiScanState by remember { mutableStateOf(WifiScanState()) }
     var wifiScanTrigger by remember { mutableIntStateOf(0) }
     var showAllWifiPicker by remember { mutableStateOf(false) }
+    var showWifiQrScanner by remember { mutableStateOf(false) }
 
     val latestState by rememberUpdatedState(state)
     val latestFindDuplicate by rememberUpdatedState(findDuplicateByUid)
@@ -424,11 +429,37 @@ fun QuickProvisionScreen(
                                     .padding(14.dp),
                                 verticalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                Text(
-                                    text = "2. Wi-Fi 网络配置",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    color = InkBlack
-                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "2. Wi-Fi 网络配置",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = InkBlack
+                                    )
+                                    TextButton(
+                                        onClick = { showWifiQrScanner = true },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                        modifier = Modifier
+                                            .height(34.dp)
+                                            .testTag("quick_provision_scan_qr_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.QrCodeScanner,
+                                            contentDescription = null,
+                                            tint = TechBlue,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(Modifier.width(4.dp))
+                                        Text(
+                                            text = "扫码导入 Wi-Fi",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = TechBlue
+                                        )
+                                    }
+                                }
 
                                 WifiAutoScanSection(
                                     scanState = wifiScanState,
@@ -968,6 +999,26 @@ fun QuickProvisionScreen(
             },
             onRescanClick = { wifiScanTrigger++ },
             onDismiss = { showAllWifiPicker = false }
+        )
+    }
+
+    if (showWifiQrScanner && state.step == QuickProvisionStep.FORM) {
+        QrScannerDialog(
+            title = "扫码导入 Wi-Fi 凭证",
+            subtitle = "支持 WIFI:T:WPA;S:... 标准码及 JSON Wi-Fi 二维码",
+            manualPlaceholder = "WIFI:T:WPA;S:IST_Office;P:12345678;;",
+            onValidateAndConsume = { raw ->
+                ProvisionQrParser.parseWifiCredentials(raw).fold(
+                    onSuccess = { wifi ->
+                        onQrWifiImported(wifi.ssid, wifi.password, wifi.deviceName)
+                        null
+                    },
+                    onFailure = { err ->
+                        err.localizedMessage ?: "未识别为有效的 Wi-Fi 二维码"
+                    }
+                )
+            },
+            onDismiss = { showWifiQrScanner = false }
         )
     }
 }

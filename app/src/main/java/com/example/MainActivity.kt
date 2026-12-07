@@ -32,6 +32,7 @@ import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.Nfc
 import androidx.compose.material.icons.filled.WarningAmber
+import androidx.compose.material.icons.filled.WifiTethering
 import androidx.compose.material.icons.outlined.Bolt
 import androidx.compose.material.icons.outlined.Devices
 import androidx.compose.material.icons.outlined.MenuBook
@@ -61,6 +62,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -77,6 +79,7 @@ import com.example.ui.screens.GuideScreen
 import com.example.ui.screens.LogsScreen
 import com.example.ui.screens.QuickProvisionScreen
 import com.example.ui.screens.TagInspectorScreen
+import com.example.ui.screens.WifiProvisionScreen
 import com.example.ui.theme.AlertRed
 import com.example.ui.theme.AlertRedBg
 import com.example.ui.theme.AlertRedBorder
@@ -127,6 +130,7 @@ fun ProvisionerApp(viewModel: ProvisionerViewModel) {
     val provisionDialogState by viewModel.provisionDialog.collectAsStateWithLifecycle()
     val tagInspectorState by viewModel.tagInspector.collectAsStateWithLifecycle()
     val quickProvisionState by viewModel.quickProvision.collectAsStateWithLifecycle()
+    val wifiProvisionState by viewModel.wifiProvision.collectAsStateWithLifecycle()
     val snackbarMessage by viewModel.snackbarMessage.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
@@ -238,11 +242,14 @@ fun ProvisionerApp(viewModel: ProvisionerViewModel) {
 
                 HorizontalDivider(color = SubtleBorder, thickness = 1.dp)
 
-                // NFC status alert banner when hardware is unsupported or disabled
-                AnimatedVisibility(visible = nfcAvailability != NfcAvailability.ENABLED) {
+                // NFC status alert banner when hardware is unsupported or disabled (hidden on wireless provisioning tab)
+                AnimatedVisibility(
+                    visible = nfcAvailability != NfcAvailability.ENABLED && activeTab != AppTab.WIFI_PROVISION
+                ) {
                     NfcStatusBanner(
                         availability = nfcAvailability,
-                        onOpenSettings = { NfcHelper.openNfcSettings(context) }
+                        onOpenSettings = { NfcHelper.openNfcSettings(context) },
+                        onSwitchToWirelessProvision = { viewModel.selectTab(AppTab.WIFI_PROVISION) }
                     )
                 }
             }
@@ -259,6 +266,7 @@ fun ProvisionerApp(viewModel: ProvisionerViewModel) {
                         val icon = when (tab) {
                             AppTab.DEVICES -> if (selected) Icons.Filled.Devices else Icons.Outlined.Devices
                             AppTab.QUICK_PROVISION -> if (selected) Icons.Filled.Bolt else Icons.Outlined.Bolt
+                            AppTab.WIFI_PROVISION -> Icons.Filled.WifiTethering
                             AppTab.READ_TAG -> Icons.Filled.Nfc
                             AppTab.LOGS -> if (selected) Icons.AutoMirrored.Filled.ListAlt else Icons.AutoMirrored.Outlined.ListAlt
                             AppTab.GUIDE -> if (selected) Icons.Filled.MenuBook else Icons.Outlined.MenuBook
@@ -275,7 +283,7 @@ fun ProvisionerApp(viewModel: ProvisionerViewModel) {
                             label = {
                                 Text(
                                     text = tab.label,
-                                    style = MaterialTheme.typography.labelSmall,
+                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
                                     maxLines = 1,
                                     softWrap = false,
                                     overflow = TextOverflow.Ellipsis
@@ -328,6 +336,7 @@ fun ProvisionerApp(viewModel: ProvisionerViewModel) {
                         onNameChange = viewModel::updateQuickProvisionName,
                         onSsidChange = viewModel::updateQuickProvisionSsid,
                         onPasswordChange = viewModel::updateQuickProvisionPassword,
+                        onQrWifiImported = viewModel::applyScannedWifiToQuickProvision,
                         onFormatChange = viewModel::updateQuickProvisionFormat,
                         onOverwriteChange = viewModel::updateQuickProvisionOverwrite,
                         onStartTap = viewModel::startQuickProvisionTap,
@@ -338,6 +347,45 @@ fun ProvisionerApp(viewModel: ProvisionerViewModel) {
                         onGoToDevices = { viewModel.selectTab(AppTab.DEVICES) },
                         onOpenNfcSettings = { NfcHelper.openNfcSettings(context) },
                         onCopyFeedback = viewModel::showMessage
+                    )
+                }
+
+                AppTab.WIFI_PROVISION -> {
+                    WifiProvisionScreen(
+                        state = wifiProvisionState,
+                        onSelectTransport = viewModel::selectEspTransport,
+                        onSelectSecurity = viewModel::selectEspSecurity,
+                        onDeviceAliasChange = viewModel::updateEspDeviceAlias,
+                        onBlePrefixChange = viewModel::updateEspBlePrefix,
+                        onSoftApSsidChange = viewModel::updateEspSoftApSsid,
+                        onSoftApPasswordChange = viewModel::updateEspSoftApPassword,
+                        onSoftApSuffixFilterChange = viewModel::updateEspSoftApSuffixFilter,
+                        onUsernameChange = viewModel::updateEspUsername,
+                        onPopChange = viewModel::updateEspPop,
+                        onApplyQrConfig = viewModel::applyEspQrConfig,
+                        onApplyScannedSoftApWifi = viewModel::applyScannedWifiToSoftAp,
+                        onApplyScannedTargetWifi = viewModel::applyScannedWifiToEspTarget,
+                        onProceedToConnect = viewModel::proceedEspToConnectStep,
+                        onBackToSetup = viewModel::backToEspSetup,
+                        onBackToConnect = viewModel::backToEspConnect,
+                        onSetBleScanning = viewModel::setEspBleScanning,
+                        onBleDeviceFound = viewModel::onEspBleDeviceFound,
+                        onSetConnecting = viewModel::setEspConnecting,
+                        onConnectingStageChange = viewModel::updateEspConnectingStage,
+                        onDeviceConnected = viewModel::onEspDeviceConnected,
+                        onConnectionFailed = viewModel::onEspConnectionFailed,
+                        onDeviceDisconnected = viewModel::onEspDeviceDisconnected,
+                        onSetDeviceWifiScanning = viewModel::setEspDeviceWifiScanning,
+                        onDeviceWifiReceived = viewModel::onEspWifiListReceived,
+                        onDeviceWifiFailed = viewModel::onEspWifiScanFailed,
+                        onTargetSsidChange = viewModel::updateEspTargetSsid,
+                        onTargetPasswordChange = viewModel::updateEspTargetPassword,
+                        onPrepareProvision = viewModel::prepareEspWifiProvision,
+                        onProvisionProgress = viewModel::onEspProvisionProgress,
+                        onProvisionSuccess = viewModel::onEspProvisionSuccess,
+                        onProvisionFailed = viewModel::onEspProvisionFailed,
+                        onResetFlow = viewModel::resetEspProvisionFlow,
+                        onGoToDevices = { viewModel.selectTab(AppTab.DEVICES) }
                     )
                 }
 
@@ -393,6 +441,7 @@ fun ProvisionerApp(viewModel: ProvisionerViewModel) {
         nfcAvailability = nfcAvailability,
         onSsidChange = viewModel::updateProvisionSsid,
         onPasswordChange = viewModel::updateProvisionPassword,
+        onQrWifiImported = viewModel::applyScannedWifiToProvisionDialog,
         onFormatChange = viewModel::updateProvisionFormat,
         onStartWriteTap = viewModel::startWaitingForWriteTap,
         onStartClearTap = viewModel::startWaitingForClearTap,
@@ -407,7 +456,8 @@ fun ProvisionerApp(viewModel: ProvisionerViewModel) {
 @Composable
 private fun NfcStatusBanner(
     availability: NfcAvailability,
-    onOpenSettings: () -> Unit
+    onOpenSettings: () -> Unit,
+    onSwitchToWirelessProvision: () -> Unit
 ) {
     val isUnsupported = availability == NfcAvailability.NOT_SUPPORTED
     Surface(
@@ -439,16 +489,31 @@ private fun NfcStatusBanner(
                 )
                 Text(
                     text = if (isUnsupported) {
-                        "当前手机不支持 NFC 硬件，仅可浏览本地记录"
+                        "当前手机无 NFC 硬件，请改用「WiFi配网」"
                     } else {
-                        "NFC 功能未开启，请开启后刷卡配网"
+                        "NFC 未开启，可开启 NFC 或使用「WiFi配网」"
                     },
                     style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
                     color = InkBlack
                 )
             }
-            if (!isUnsupported) {
-                Spacer(Modifier.width(8.dp))
+            Spacer(Modifier.width(8.dp))
+            if (isUnsupported) {
+                OutlinedButton(
+                    onClick = onSwitchToWirelessProvision,
+                    border = BorderStroke(1.dp, AlertRed),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = PureWhiteSurface,
+                        contentColor = AlertRed
+                    ),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier
+                        .height(36.dp)
+                        .testTag("banner_switch_wireless_button")
+                ) {
+                    Text("去无线配网", style = MaterialTheme.typography.labelMedium)
+                }
+            } else {
                 OutlinedButton(
                     onClick = onOpenSettings,
                     border = BorderStroke(1.dp, PendingAmber),
