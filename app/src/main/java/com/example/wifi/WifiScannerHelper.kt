@@ -173,7 +173,7 @@ object WifiScannerHelper {
         )
     }
 
-    private val STANDARD_PROV_SSID_REGEX = Regex("^PROV_[0-9A-F]{6}$")
+    private val STANDARD_PROV_SSID_REGEX = Regex("^EP1_[0-9A-F]{6}$")
 
     fun isStandardProvSoftApSsid(ssid: String): Boolean {
         return STANDARD_PROV_SSID_REGEX.matches(ssid.trim())
@@ -184,6 +184,8 @@ object WifiScannerHelper {
         val upper = trimmed.uppercase()
         if (upper.isEmpty()) return false
         return isStandardProvSoftApSsid(trimmed) ||
+            upper.startsWith("EP1_") ||
+            upper.startsWith("EP1-") ||
             upper.startsWith("PROV_") ||
             upper.startsWith("PROV-") ||
             upper.startsWith("ESP_") ||
@@ -203,6 +205,7 @@ object WifiScannerHelper {
                 normalizedSuffix.isNotEmpty() && it.ssid.trim().uppercase().endsWith(normalizedSuffix)
             }
                 .thenByDescending { isStandardProvSoftApSsid(it.ssid) }
+                .thenByDescending { it.ssid.trim().uppercase().startsWith("EP1_") }
                 .thenByDescending { isLikelySoftApSsid(it.ssid) }
                 .thenByDescending { it.rssi }
                 .thenBy { it.ssid.lowercase() }

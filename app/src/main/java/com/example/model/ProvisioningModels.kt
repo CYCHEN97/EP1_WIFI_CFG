@@ -497,7 +497,7 @@ sealed interface ParsedProvisionQr {
 }
 
 object EspQrPayloadParser {
-    val STANDARD_PROV_SSID_REGEX = Regex("^PROV_[0-9A-F]{6}$")
+    val STANDARD_PROV_SSID_REGEX = Regex("^EP1_[0-9A-F]{6}$")
 
     fun isStandardProvName(name: String): Boolean {
         return STANDARD_PROV_SSID_REGEX.matches(name.trim())
@@ -552,7 +552,7 @@ object EspQrPayloadParser {
                     add("transport 字段「$transportRaw」非标准值，已按 ${transport.shortLabel} 处理")
                 }
                 if (!isStandardProvName(name)) {
-                    add("设备名称「$name」不符合标准命名格式 ^PROV_[0-9A-F]{6}$")
+                    add("设备名称「$name」不符合标准命名格式 ^EP1_[0-9A-F]{6}$")
                 }
                 if (security == EspSecurityMode.SEC_2 && username.isBlank()) {
                     add("二维码未提供 Sec2 username，将回退默认联调凭据「${EspProvisionCredentialsProvider.DEV_USERNAME}」")
@@ -775,7 +775,7 @@ data class WifiProvisionState(
     val transport: EspTransportMode = EspTransportMode.SOFTAP,
     val security: EspSecurityMode = EspSecurityMode.SEC_2,
     val deviceAlias: String = "",
-    val blePrefix: String = "PROV_",
+    val blePrefix: String = "EP1_",
     val softApSsid: String = "",
     val softApPassword: String = "",
     val softApSuffixFilter: String = "",
@@ -801,5 +801,14 @@ data class WifiProvisionState(
     val isProvisioning: Boolean = false,
     val provisionPhase: EspProvisionPhase = EspProvisionPhase.IDLE,
     val errorMessage: String? = null,
-    val savedDevice: BoundDevice? = null
+    val savedDevice: BoundDevice? = null,
+    val pendingBindAfterSoftAp: Boolean = false,
+    val isWaitingForNetworkRestore: Boolean = false,
+    val isNetworkRestored: Boolean = false,
+    val networkCheckTimedOut: Boolean = false,
+    val restoredNetworkSummary: String = "",
+    val showSoftApBindDialog: Boolean = false,
+    val softApBindDeviceName: String = "",
+    val softApBindNameError: String? = null,
+    val softApBindDuplicateDeviceName: String? = null
 )

@@ -1264,6 +1264,15 @@ class ProvisionerViewModel(
                 isScanningDeviceWifi = false,
                 isProvisioning = false,
                 provisionPhase = EspProvisionPhase.IDLE,
+                pendingBindAfterSoftAp = false,
+                isWaitingForNetworkRestore = false,
+                isNetworkRestored = false,
+                networkCheckTimedOut = false,
+                restoredNetworkSummary = "",
+                showSoftApBindDialog = false,
+                softApBindDeviceName = "",
+                softApBindNameError = null,
+                softApBindDuplicateDeviceName = null,
                 errorMessage = null
             )
         }
@@ -1450,41 +1459,6 @@ class ProvisionerViewModel(
         val logUid = effectiveUid.ifBlank { deviceUidKey }
         val vendorName = state.connectedVendor.ifBlank { IST_VENDOR_NAME }
 
-        val existing = _devices.value.firstOrNull {
-            it.uid.equals(deviceUidKey, ignoreCase = true) ||
-                (effectiveUid.isNotEmpty() && it.uid.replace(":", "").equals(effectiveUid, ignoreCase = true))
-        }
-        val savedDevice: BoundDevice
-        val updatedDevices: List<BoundDevice>
-
-        if (existing != null) {
-            savedDevice = existing.copy(
-                name = finalDeviceName,
-                status = ProvisionStatus.PROVISIONED,
-                wifiSsid = trimmedSsid,
-                wifiPassword = state.targetPassword,
-                provisionedAt = now
-            )
-            updatedDevices = _devices.value.map { item ->
-                if (item.id == existing.id) savedDevice else item
-            }
-        } else {
-            savedDevice = BoundDevice(
-                id = UUID.randomUUID().toString(),
-                uid = deviceUidKey,
-                name = finalDeviceName,
-                boundAt = now,
-                status = ProvisionStatus.PROVISIONED,
-                wifiSsid = trimmedSsid,
-                wifiPassword = state.targetPassword,
-                provisionedAt = now
-            )
-            updatedDevices = listOf(savedDevice) + _devices.value
-        }
-
-        _devices.value = updatedDevices
-        repository.saveDevices(updatedDevices)
-
         // Note: Logs strictly exclude Sec2 username, PoP, and session keys
         val (logHex, logAscii) = EspProvisionHelper.buildLogHexAndAscii(
             transport = state.transport,
@@ -1511,16 +1485,254 @@ class ProvisionerViewModel(
             )
         )
 
+        val existing = findMatchingEspDevice(deviceUidKey, effectiveUid)
+
+        if (state.transport == EspTransportMode.SOFTAP) {
+            // SoftAP hotspot has no upstream internet; defer device binding until phone regains external network
+            _wifiProvision.update {
+                it.copy(
+                    step = WifiProvisionStep.SUCCESS,
+                    isProvisioning = false,
+                    provisionPhase = EspProvisionPhase.COMPLETED,
+                    savedDevice = null,
+                    pendingBindAfterSoftAp = true,
+                    isWaitingForNetworkRestore = true,
+                    isNetworkRestored = false,
+                    networkCheckTimedOut = false,
+                    restoredNetworkSummary = "",
+                    showSoftApBindDialog = false,
+                    softApBindDeviceName = finalDeviceName,
+                    softApBindNameError = null,
+                    softApBindDuplicateDeviceName = existing?.name,
+                    errorMessage = null
+                )
+            }
+            _snackbarMessage.value = "Wi-Fi 配网成功，等待手机恢复外网后弹出绑定设备"
+        } else {
+            val savedDevice = upsertEspBoundDevice(
+                existing = existing,
+                deviceUidKey = deviceUidKey,
+                deviceName = finalDeviceName,
+                ssid = trimmedSsid,
+                password = state.targetPassword,
+                timestamp = now
+            )
+            _wifiProvision.update {
+                it.copy(
+                    step = WifiProvisionStep.SUCCESS,
+                    isProvisioning = false,
+                    provisionPhase = EspProvisionPhase.COMPLETED,
+                    savedDevice = savedDevice,
+                    pendingBindAfterSoftAp = false,
+                    isWaitingForNetworkRestore = false,
+                    isNetworkRestored = true,
+                    networkCheckTimedOut = false,
+                    restoredNetworkSummary = "BLE 通道（未中断外网）",
+                    showSoftApBindDialog = false,
+                    errorMessage = null
+                )
+            }
+            _snackbarMessage.value = "已完成 ${state.transport.shortLabel} 无线配网「$finalDeviceName」"
+        }
+    }
+
+    fun onSoftApNetworkRestored(networkSummary: String) {
+        val state = _wifiProvision.value
+        if (state.step != WifiProvisionStep.SUCCESS || state.transport != EspTransportMode.SOFTAP) return
+
+        val effectiveUid = state.connectedUid
+        val rawName = state.connectedDeviceName.ifBlank { state.softApSsid.ifBlank { "ESP32 设备" } }
+        val deviceUidKey = state.connectedDeviceId.ifBlank { effectiveUid.ifBlank { "ESP:$rawName" } }
+        val existing = findMatchingEspDevice(deviceUidKey, effectiveUid)
+
+        val shouldAutoPopup = state.pendingBindAfterSoftAp && state.savedDevice == null
         _wifiProvision.update {
             it.copy(
-                step = WifiProvisionStep.SUCCESS,
-                isProvisioning = false,
-                provisionPhase = EspProvisionPhase.COMPLETED,
-                savedDevice = savedDevice,
-                errorMessage = null
+                isWaitingForNetworkRestore = false,
+                isNetworkRestored = true,
+                networkCheckTimedOut = false,
+                restoredNetworkSummary = networkSummary.ifBlank { "外网已连接" },
+                softApBindDuplicateDeviceName = existing?.name,
+                showSoftApBindDialog = if (shouldAutoPopup) true else it.showSoftApBindDialog
             )
         }
-        _snackbarMessage.value = "已完成 ${state.transport.shortLabel} 无线配网「$finalDeviceName」"
+    }
+
+    fun onSoftApNetworkRestoreTimeout() {
+        _wifiProvision.update { state ->
+            if (state.step == WifiProvisionStep.SUCCESS && state.transport == EspTransportMode.SOFTAP && !state.isNetworkRestored) {
+                state.copy(
+                    isWaitingForNetworkRestore = false,
+                    isNetworkRestored = false,
+                    networkCheckTimedOut = true,
+                    showSoftApBindDialog = false
+                )
+            } else {
+                state
+            }
+        }
+    }
+
+    fun retrySoftApNetworkCheck() {
+        _wifiProvision.update { state ->
+            if (state.step == WifiProvisionStep.SUCCESS && state.transport == EspTransportMode.SOFTAP && state.savedDevice == null) {
+                state.copy(
+                    isWaitingForNetworkRestore = true,
+                    networkCheckTimedOut = false
+                )
+            } else {
+                state
+            }
+        }
+    }
+
+    fun openSoftApBindDialog() {
+        val state = _wifiProvision.value
+        if (state.step != WifiProvisionStep.SUCCESS) return
+        if (!state.isNetworkRestored) {
+            _snackbarMessage.value = "请先恢复外部网络连接后，再进行设备绑定"
+            retrySoftApNetworkCheck()
+            return
+        }
+        val effectiveUid = state.connectedUid
+        val rawName = state.connectedDeviceName.ifBlank { state.softApSsid.ifBlank { "ESP32 设备" } }
+        val deviceUidKey = state.connectedDeviceId.ifBlank { effectiveUid.ifBlank { "ESP:$rawName" } }
+        val existing = findMatchingEspDevice(deviceUidKey, effectiveUid)
+        _wifiProvision.update {
+            it.copy(
+                showSoftApBindDialog = true,
+                softApBindNameError = null,
+                softApBindDuplicateDeviceName = existing?.name
+            )
+        }
+    }
+
+    fun dismissSoftApBindDialog() {
+        _wifiProvision.update {
+            it.copy(showSoftApBindDialog = false, softApBindNameError = null)
+        }
+    }
+
+    fun updateSoftApBindDeviceName(name: String) {
+        _wifiProvision.update {
+            it.copy(softApBindDeviceName = name, softApBindNameError = null)
+        }
+    }
+
+    fun confirmSoftApBindDevice(overwriteExisting: Boolean = false): Boolean {
+        val state = _wifiProvision.value
+        if (state.step != WifiProvisionStep.SUCCESS) return false
+        if (!state.isNetworkRestored) {
+            _snackbarMessage.value = "当前尚无外部网络，请先恢复网络后再绑定设备"
+            return false
+        }
+
+        val finalName = state.softApBindDeviceName.trim()
+        if (finalName.isEmpty()) {
+            _wifiProvision.update { it.copy(softApBindNameError = "请输入设备名称") }
+            return false
+        }
+
+        val rawName = state.connectedDeviceName.ifBlank { state.softApSsid.ifBlank { "ESP32 设备" } }
+        val effectiveUid = state.connectedUid
+        val deviceUidKey = state.connectedDeviceId.ifBlank { effectiveUid.ifBlank { "ESP:$rawName" } }
+        val existing = findMatchingEspDevice(deviceUidKey, effectiveUid)
+
+        if (existing != null && !overwriteExisting) {
+            _wifiProvision.update { it.copy(softApBindDuplicateDeviceName = existing.name) }
+            return false
+        }
+
+        val now = System.currentTimeMillis()
+        val trimmedSsid = state.targetSsid.trim()
+        val savedDevice = upsertEspBoundDevice(
+            existing = existing,
+            deviceUidKey = deviceUidKey,
+            deviceName = finalName,
+            ssid = trimmedSsid,
+            password = state.targetPassword,
+            timestamp = now
+        )
+
+        val logUid = effectiveUid.ifBlank { deviceUidKey }
+        val vendorName = state.connectedVendor.ifBlank { IST_VENDOR_NAME }
+        val uidClean = logUid.replace(":", "")
+        val uidByteCount = (uidClean.length / 2).coerceAtLeast(1)
+        val (bindHex, bindAscii) = NfcHelper.buildBindLogHexAndAscii(logUid, uidByteCount)
+        appendLog(
+            NfcLogEntry(
+                id = UUID.randomUUID().toString(),
+                timestamp = now,
+                type = NfcLogType.READ_UID,
+                uid = logUid,
+                deviceName = finalName,
+                summary = "[SoftAP] 外网恢复后绑定设备「$finalName」(${state.restoredNetworkSummary.ifBlank { "外网已连接" }})",
+                payload = "UID=$logUid | VENDOR=$vendorName | SSID=$trimmedSsid",
+                byteCount = uidByteCount,
+                isSuccess = true,
+                hexData = bindHex,
+                asciiData = bindAscii
+            )
+        )
+
+        _wifiProvision.update {
+            it.copy(
+                savedDevice = savedDevice,
+                deviceAlias = finalName,
+                pendingBindAfterSoftAp = false,
+                showSoftApBindDialog = false,
+                softApBindNameError = null,
+                softApBindDuplicateDeviceName = null
+            )
+        }
+        _snackbarMessage.value = "已完成设备绑定「$finalName」"
+        return true
+    }
+
+    private fun findMatchingEspDevice(deviceUidKey: String, effectiveUid: String): BoundDevice? {
+        return _devices.value.firstOrNull {
+            it.uid.equals(deviceUidKey, ignoreCase = true) ||
+                (effectiveUid.isNotEmpty() && it.uid.replace(":", "").equals(effectiveUid, ignoreCase = true))
+        }
+    }
+
+    private fun upsertEspBoundDevice(
+        existing: BoundDevice?,
+        deviceUidKey: String,
+        deviceName: String,
+        ssid: String,
+        password: String,
+        timestamp: Long
+    ): BoundDevice {
+        val savedDevice: BoundDevice
+        val updatedDevices: List<BoundDevice>
+        if (existing != null) {
+            savedDevice = existing.copy(
+                name = deviceName,
+                status = ProvisionStatus.PROVISIONED,
+                wifiSsid = ssid,
+                wifiPassword = password,
+                provisionedAt = timestamp
+            )
+            updatedDevices = _devices.value.map { item ->
+                if (item.id == existing.id) savedDevice else item
+            }
+        } else {
+            savedDevice = BoundDevice(
+                id = UUID.randomUUID().toString(),
+                uid = deviceUidKey,
+                name = deviceName,
+                boundAt = timestamp,
+                status = ProvisionStatus.PROVISIONED,
+                wifiSsid = ssid,
+                wifiPassword = password,
+                provisionedAt = timestamp
+            )
+            updatedDevices = listOf(savedDevice) + _devices.value
+        }
+        _devices.value = updatedDevices
+        repository.saveDevices(updatedDevices)
+        return savedDevice
     }
 
     fun onEspProvisionFailed(message: String) {

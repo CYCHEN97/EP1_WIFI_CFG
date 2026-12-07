@@ -30,6 +30,7 @@ import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.BluetoothSearching
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Clear
+import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
@@ -39,6 +40,7 @@ import androidx.compose.material.icons.filled.Router
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material.icons.filled.WifiTethering
 import androidx.compose.material3.AlertDialog
@@ -150,6 +152,13 @@ fun WifiProvisionScreen(
     onProvisionProgress: (EspProvisionPhase) -> Unit,
     onProvisionSuccess: () -> Unit,
     onProvisionFailed: (String) -> Unit,
+    onSoftApNetworkRestored: (String) -> Unit = {},
+    onSoftApNetworkRestoreTimeout: () -> Unit = {},
+    onRetrySoftApNetworkCheck: () -> Unit = {},
+    onOpenSoftApBindDialog: () -> Unit = {},
+    onDismissSoftApBindDialog: () -> Unit = {},
+    onSoftApBindDeviceNameChange: (String) -> Unit = {},
+    onConfirmSoftApBind: (Boolean) -> Boolean = { true },
     onResetFlow: () -> Unit,
     onGoToDevices: () -> Unit,
     modifier: Modifier = Modifier
@@ -223,6 +232,7 @@ fun WifiProvisionScreen(
                 onBackToConnect()
             }
             WifiProvisionStep.SUCCESS -> {
+                EspProvisionHelper.stopNetworkRestoreMonitor()
                 EspProvisionHelper.disconnectAndRelease()
                 onResetFlow()
             }
@@ -230,14 +240,36 @@ fun WifiProvisionScreen(
         }
     }
 
-    // Refresh Bluetooth state, permissions & active Wi-Fi scan on resume
-    DisposableEffect(lifecycleOwner, context, isPhoneWifiScanActive) {
+    // Refresh Bluetooth state, permissions, active Wi-Fi scan & SoftAP network restoration on resume
+    DisposableEffect(
+        lifecycleOwner,
+        context,
+        isPhoneWifiScanActive,
+        state.step,
+        state.transport,
+        state.pendingBindAfterSoftAp,
+        state.isNetworkRestored,
+        state.isWaitingForNetworkRestore,
+        state.softApSsid
+    ) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 hasBlePerm = EspProvisionHelper.hasBlePermissions(context)
                 isBtEnabled = EspProvisionHelper.isBluetoothEnabled(context)
                 if (isPhoneWifiScanActive) {
                     phoneWifiScanTrigger++
+                }
+                if (state.step == WifiProvisionStep.SUCCESS &&
+                    state.transport == EspTransportMode.SOFTAP &&
+                    state.pendingBindAfterSoftAp &&
+                    !state.isNetworkRestored
+                ) {
+                    val status = EspProvisionHelper.checkExternalNetworkStatus(context, state.softApSsid)
+                    if (status.isAvailable) {
+                        onSoftApNetworkRestored(status.transportLabel)
+                    } else if (!state.isWaitingForNetworkRestore) {
+                        onRetrySoftApNetworkCheck()
+                    }
                 }
             }
         }
@@ -247,9 +279,32 @@ fun WifiProvisionScreen(
         }
     }
 
+    // Monitor external internet restoration after SoftAP provisioning before popping up device bind dialog
+    val shouldMonitorSoftApRestore = state.step == WifiProvisionStep.SUCCESS &&
+        state.transport == EspTransportMode.SOFTAP &&
+        state.isWaitingForNetworkRestore &&
+        !state.isNetworkRestored
+
+    DisposableEffect(shouldMonitorSoftApRestore, state.softApSsid) {
+        if (shouldMonitorSoftApRestore) {
+            EspProvisionHelper.startNetworkRestoreMonitor(
+                context = context,
+                softApSsid = state.softApSsid,
+                onRestored = onSoftApNetworkRestored,
+                onTimeout = onSoftApNetworkRestoreTimeout
+            )
+            onDispose {
+                EspProvisionHelper.stopNetworkRestoreMonitor()
+            }
+        } else {
+            onDispose { }
+        }
+    }
+
     // Release Espressif SDK resources when leaving this tab
     DisposableEffect(Unit) {
         onDispose {
+            EspProvisionHelper.stopNetworkRestoreMonitor()
             EspProvisionHelper.stopBleScan(context)
             EspProvisionHelper.disconnectAndRelease()
         }
@@ -426,7 +481,7 @@ fun WifiProvisionScreen(
                                 .testTag("wifi_prov_no_screen_notice")
                         ) {
                             Text(
-                                text = "无屏设备提示：电子纸屏幕在配网期间不会显示二维码或进度，请以 App 本页状态为准；建议扫描串口/机身标签二维码，或点选 PROV_XXXXXX 开放热点直接配网。",
+                                text = "无屏设备提示：电子纸屏幕在配网期间不会显示二维码或进度，请以 App 本页状态为准；建议扫描串口/机身标签二维码，或点选 EP1_XXXXXX 开放热点直接配网。",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = InkBlack,
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
@@ -534,7 +589,7 @@ fun WifiProvisionScreen(
                                         value = state.blePrefix,
                                         onValueChange = onBlePrefixChange,
                                         label = { Text("BLE 广播名称前缀过滤（留空显示全部）") },
-                                        placeholder = { Text("默认 PROV_") },
+                                        placeholder = { Text("默认 EP1_") },
                                         singleLine = true,
                                         trailingIcon = {
                                             if (state.blePrefix.isNotEmpty()) {
@@ -559,7 +614,7 @@ fun WifiProvisionScreen(
                                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                                         verticalArrangement = Arrangement.spacedBy(6.dp)
                                     ) {
-                                        listOf("PROV_" to "PROV_", "IST_" to "IST_", "" to "全部蓝牙设备").forEach { (prefix, label) ->
+                                        listOf("EP1_" to "EP1_", "IST_" to "IST_", "" to "全部蓝牙设备").forEach { (prefix, label) ->
                                             val active = state.blePrefix == prefix
                                             Surface(
                                                 onClick = { onBlePrefixChange(prefix) },
@@ -586,7 +641,7 @@ fun WifiProvisionScreen(
                                         value = state.softApSuffixFilter,
                                         onValueChange = onSoftApSuffixFilterChange,
                                         label = { Text("多设备热点后缀快速筛选（可选）") },
-                                        placeholder = { Text("例如输入标签后6位 A1B2C3，快速区分多台 PROV_ 设备") },
+                                        placeholder = { Text("例如输入标签后6位 A1B2C3，快速区分多台 EP1_ 设备") },
                                         singleLine = true,
                                         trailingIcon = {
                                             if (state.softApSuffixFilter.isNotEmpty()) {
@@ -623,17 +678,17 @@ fun WifiProvisionScreen(
                                         },
                                         onOpenWifiSettings = { WifiScannerHelper.openWifiSettings(context) },
                                         onOpenLocationSettings = { WifiScannerHelper.openLocationSettings(context) },
-                                        scanningTitle = "正在自动扫描 PROV_XXXXXX 热点...",
-                                        readyTitlePrefix = "点击填入热点（PROV_ 优先）",
+                                        scanningTitle = "正在自动扫描 EP1_XXXXXX 热点...",
+                                        readyTitlePrefix = "点击填入热点（EP1_ 优先）",
                                         idleTitle = "自动扫描 SoftAP 热点",
-                                        emptyIdleMessage = "暂未发现周边热点，可点击刷新或手动输入 PROV_XXXXXX",
+                                        emptyIdleMessage = "暂未发现周边热点，可点击刷新或手动输入 EP1_XXXXXX",
                                         sectionTag = "softap_auto_scan_section"
                                     )
                                     OutlinedTextField(
                                         value = state.softApSsid,
                                         onValueChange = onSoftApSsidChange,
                                         label = { Text("设备 SoftAP 热点名称（留空则使用当前已连热点）") },
-                                        placeholder = { Text("点击上方 PROV_XXXXXX 热点自动填入") },
+                                        placeholder = { Text("点击上方 EP1_XXXXXX 热点自动填入") },
                                         singleLine = true,
                                         trailingIcon = {
                                             if (state.softApSsid.isNotEmpty()) {
@@ -814,7 +869,11 @@ fun WifiProvisionScreen(
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
                                     Text(
-                                        text = "设备 UID 与厂商标识无需手工输入：连接热点后 App 将自动向 ESP32S31 读取（/proto-ver）。",
+                                        text = if (state.transport == EspTransportMode.SOFTAP) {
+                                            "设备 UID 与厂商由 App 向 ESP32S31 自动读取（/proto-ver）。SoftAP 热点期间无外网，待配网完成并恢复手机网络后，将自动弹出「绑定设备」操作。"
+                                        } else {
+                                            "设备 UID 与厂商标识无需手工输入：连接后 App 将自动向 ESP32S31 读取（/proto-ver）。"
+                                        },
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MutedInk,
                                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
@@ -824,7 +883,15 @@ fun WifiProvisionScreen(
                                 OutlinedTextField(
                                     value = state.deviceAlias,
                                     onValueChange = onDeviceAliasChange,
-                                    label = { Text("设备备注名称（可选，配网后同步保存到设备列表）") },
+                                    label = {
+                                        Text(
+                                            if (state.transport == EspTransportMode.SOFTAP) {
+                                                "设备预填名称（可选，恢复网络后在绑定弹窗确认）"
+                                            } else {
+                                                "设备备注名称（可选，配网后同步保存到设备列表）"
+                                            }
+                                        )
+                                    },
                                     placeholder = { Text("例如：大厅 1 号广告机（留空将使用设备广播名）") },
                                     singleLine = true,
                                     colors = OutlinedTextFieldDefaults.colors(
@@ -1190,7 +1257,7 @@ fun WifiProvisionScreen(
                                             DetailRow("厂商校验标识", IST_VENDOR_NAME)
                                             Text(
                                                 text = if (state.softApSsid.isBlank()) {
-                                                    "当前未指定热点，可直接从下方扫描选择 PROV_XXXXXX 或在「系统 Wi-Fi 设置」手动连入后点连接。"
+                                                    "当前未指定热点，可直接从下方扫描选择 EP1_XXXXXX 或在「系统 Wi-Fi 设置」手动连入后点连接。"
                                                 } else {
                                                     "点击「连接 SoftAP 设备」后将自动连入开放热点「${state.softApSsid.trim()}」，绑定进程网络并访问 192.168.4.1/proto-ver 校验协议与设备 UID。"
                                                 },
@@ -1215,7 +1282,7 @@ fun WifiProvisionScreen(
                                             },
                                             onOpenWifiSettings = { WifiScannerHelper.openWifiSettings(context) },
                                             onOpenLocationSettings = { WifiScannerHelper.openLocationSettings(context) },
-                                            scanningTitle = "正在扫描设备 PROV_ 热点...",
+                                            scanningTitle = "正在扫描设备 EP1_ 热点...",
                                             readyTitlePrefix = "快速选择待配网热点",
                                             idleTitle = "附近 SoftAP 热点",
                                             emptyIdleMessage = "暂未扫描到热点，可点击刷新或使用系统设置连接",
@@ -1755,10 +1822,270 @@ fun WifiProvisionScreen(
                                         color = ProvisionedGreen
                                     )
                                     Text(
-                                        text = "设备已通过 Sec2 与 UID/Vendor 校验并连入 Wi-Fi；手机已退出设备热点恢复正常网络，电子纸屏幕将在稍后自动刷新。",
+                                        text = when {
+                                            state.transport == EspTransportMode.SOFTAP && state.savedDevice != null ->
+                                                "设备已连入目标 Wi-Fi 并完成绑定；手机已恢复外网，电子纸屏幕将在稍后自动刷新。"
+                                            state.transport == EspTransportMode.SOFTAP && state.isNetworkRestored ->
+                                                "设备已连入 Wi-Fi，手机外网已恢复（${state.restoredNetworkSummary}），请确认绑定设备。"
+                                            state.transport == EspTransportMode.SOFTAP ->
+                                                "设备已收到 Wi-Fi 配置并退出 SoftAP 热点；正在等待手机恢复外网连接后再弹出绑定设备。"
+                                            else ->
+                                                "设备已通过 Sec2 与 UID/Vendor 校验并连入 Wi-Fi，设备信息已同步绑定到设备列表。"
+                                        },
                                         style = MaterialTheme.typography.bodySmall,
                                         color = InkBlack
                                     )
+                                }
+                            }
+                        }
+                    }
+
+                    if (state.transport == EspTransportMode.SOFTAP) {
+                        item {
+                            when {
+                                state.savedDevice != null -> {
+                                    Surface(
+                                        color = ProvisionedGreenBg,
+                                        shape = RoundedCornerShape(12.dp),
+                                        border = BorderStroke(1.dp, ProvisionedGreenBorder),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("softap_bind_done_card")
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(14.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Filled.CloudDone,
+                                                contentDescription = null,
+                                                tint = ProvisionedGreen,
+                                                modifier = Modifier.size(24.dp)
+                                            )
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = "已完成设备绑定：${state.savedDevice.name}",
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    color = ProvisionedGreen
+                                                )
+                                                Text(
+                                                    text = "通过${state.restoredNetworkSummary.ifBlank { "外部网络" }}完成绑定，可在设备列表中查看。",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = InkBlack
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                state.isWaitingForNetworkRestore -> {
+                                    Surface(
+                                        color = TechBlueContainer,
+                                        shape = RoundedCornerShape(12.dp),
+                                        border = BorderStroke(1.dp, TechBlueBorder),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("softap_waiting_network_card")
+                                    ) {
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(14.dp),
+                                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                            ) {
+                                                CircularProgressIndicator(
+                                                    modifier = Modifier.size(20.dp),
+                                                    strokeWidth = 2.5.dp,
+                                                    color = TechBlue
+                                                )
+                                                Text(
+                                                    text = "正在等待恢复外网连接，再弹出绑定设备...",
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    color = TechBlue
+                                                )
+                                            }
+                                            Text(
+                                                text = "连接设备 SoftAP 热点期间手机无法与外部服务器通信。App 正在退出热点并等待系统恢复 Wi-Fi / 移动数据，有网络后将自动弹出「绑定设备」窗口。",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = InkBlack
+                                            )
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                OutlinedButton(
+                                                    onClick = { WifiScannerHelper.openWifiSettings(context) },
+                                                    border = BorderStroke(1.dp, TechBlueBorder),
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .height(44.dp)
+                                                ) {
+                                                    Text("系统 Wi-Fi 设置", color = TechBlue)
+                                                }
+                                                Button(
+                                                    onClick = {
+                                                        val status = EspProvisionHelper.checkExternalNetworkStatus(
+                                                            context,
+                                                            state.softApSsid
+                                                        )
+                                                        if (status.isAvailable) {
+                                                            onSoftApNetworkRestored(status.transportLabel)
+                                                        } else {
+                                                            onRetrySoftApNetworkCheck()
+                                                        }
+                                                    },
+                                                    colors = ButtonDefaults.buttonColors(
+                                                        containerColor = TechBlue,
+                                                        contentColor = PureWhiteSurface
+                                                    ),
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .height(44.dp)
+                                                        .testTag("softap_check_network_now_button")
+                                                ) {
+                                                    Text("立即检测网络")
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                !state.isNetworkRestored -> {
+                                    Surface(
+                                        color = PendingAmberBg,
+                                        shape = RoundedCornerShape(12.dp),
+                                        border = BorderStroke(1.dp, PendingAmberBorder),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("softap_network_offline_card")
+                                    ) {
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(14.dp),
+                                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Filled.WarningAmber,
+                                                    contentDescription = null,
+                                                    tint = PendingAmber,
+                                                    modifier = Modifier.size(22.dp)
+                                                )
+                                                Text(
+                                                    text = "暂未检测到外部网络，无法绑定设备",
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    color = InkBlack
+                                                )
+                                            }
+                                            Text(
+                                                text = "请确认手机已退出「${state.softApSsid.ifBlank { "EP1_XXXXXX" }}」设备热点，并已连接到可访问外网的 Wi-Fi 或开启移动数据，随后点击「重新检测网络」。",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = InkBlack
+                                            )
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                OutlinedButton(
+                                                    onClick = { WifiScannerHelper.openWifiSettings(context) },
+                                                    border = BorderStroke(1.dp, PendingAmber),
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .height(48.dp)
+                                                ) {
+                                                    Text("打开 Wi-Fi 设置", color = PendingAmber)
+                                                }
+                                                Button(
+                                                    onClick = {
+                                                        val status = EspProvisionHelper.checkExternalNetworkStatus(
+                                                            context,
+                                                            state.softApSsid
+                                                        )
+                                                        if (status.isAvailable) {
+                                                            onSoftApNetworkRestored(status.transportLabel)
+                                                        } else {
+                                                            onRetrySoftApNetworkCheck()
+                                                        }
+                                                    },
+                                                    colors = ButtonDefaults.buttonColors(
+                                                        containerColor = TechBlue,
+                                                        contentColor = PureWhiteSurface
+                                                    ),
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .height(48.dp)
+                                                        .testTag("softap_retry_network_button")
+                                                ) {
+                                                    Text("重新检测网络")
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                else -> {
+                                    Surface(
+                                        color = TechBlueContainer,
+                                        shape = RoundedCornerShape(12.dp),
+                                        border = BorderStroke(1.dp, TechBlueBorder),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("softap_network_ready_bind_card")
+                                    ) {
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(14.dp),
+                                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Filled.CloudDone,
+                                                    contentDescription = null,
+                                                    tint = TechBlue,
+                                                    modifier = Modifier.size(22.dp)
+                                                )
+                                                Text(
+                                                    text = "外网已恢复（${state.restoredNetworkSummary}）· 可绑定设备",
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    color = TechBlue
+                                                )
+                                            }
+                                            Text(
+                                                text = "手机已恢复外部网络通信，点击下方按钮立即确认并绑定该设备到系统。",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = InkBlack
+                                            )
+                                            Button(
+                                                onClick = onOpenSoftApBindDialog,
+                                                colors = ButtonDefaults.buttonColors(
+                                                    containerColor = TechBlue,
+                                                    contentColor = PureWhiteSurface
+                                                ),
+                                                shape = RoundedCornerShape(10.dp),
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .height(48.dp)
+                                                    .testTag("wifi_prov_open_softap_bind_button")
+                                            ) {
+                                                Text("绑定设备")
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1779,7 +2106,10 @@ fun WifiProvisionScreen(
                                 verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 DetailRow("厂商信息", "${state.connectedVendor.ifBlank { IST_VENDOR_NAME }} (富创通)")
-                                DetailRow("设备名称", saved?.name ?: state.connectedDeviceName)
+                                DetailRow(
+                                    "设备名称",
+                                    saved?.name ?: state.softApBindDeviceName.ifBlank { state.connectedDeviceName }
+                                )
                                 DetailRow(
                                     "设备 UID",
                                     state.connectedUid.ifBlank { saved?.uid ?: state.connectedDeviceId },
@@ -1788,6 +2118,16 @@ fun WifiProvisionScreen(
                                 DetailRow("配网通道", state.transport.label)
                                 DetailRow("安全等级", state.security.label)
                                 DetailRow("已配网 Wi-Fi", state.targetSsid.trim())
+                                if (state.transport == EspTransportMode.SOFTAP) {
+                                    DetailRow(
+                                        "绑定状态",
+                                        when {
+                                            saved != null -> "已绑定"
+                                            state.isNetworkRestored -> "待确认绑定（网络已就绪）"
+                                            else -> "等待外网恢复后绑定"
+                                        }
+                                    )
+                                }
                             }
                         }
                     }
@@ -1795,7 +2135,10 @@ fun WifiProvisionScreen(
                     item {
                         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             Button(
-                                onClick = onResetFlow,
+                                onClick = {
+                                    EspProvisionHelper.stopNetworkRestoreMonitor()
+                                    onResetFlow()
+                                },
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = TechBlue,
                                     contentColor = PureWhiteSurface
@@ -1840,7 +2183,7 @@ fun WifiProvisionScreen(
         QrScannerDialog(
             title = "扫码导入配网参数",
             subtitle = "支持串口输出 / 机身标签 ESP SoftAP (Sec2) / BLE 二维码及标准 WIFI: 码",
-            manualPlaceholder = "{\"ver\":\"v1\",\"name\":\"PROV_A1B2C3\",\"username\":\"wifiprov\",\"pop\":\"abcd1234\",\"transport\":\"softap\"}",
+            manualPlaceholder = "{\"ver\":\"v1\",\"name\":\"EP1_A1B2C3\",\"username\":\"wifiprov\",\"pop\":\"abcd1234\",\"transport\":\"softap\"}",
             onValidateAndConsume = { raw ->
                 val parsedResult = ProvisionQrParser.parseAny(raw)
                 parsedResult.fold(
@@ -1983,6 +2326,140 @@ fun WifiProvisionScreen(
             onDismiss = { showAllPhoneWifiPicker = false }
         )
     }
+
+    if (state.showSoftApBindDialog && state.step == WifiProvisionStep.SUCCESS && state.isNetworkRestored) {
+        SoftApBindDeviceDialog(
+            state = state,
+            onNameChange = onSoftApBindDeviceNameChange,
+            onConfirmBind = onConfirmSoftApBind,
+            onDismiss = onDismissSoftApBindDialog
+        )
+    }
+}
+
+@Composable
+private fun SoftApBindDeviceDialog(
+    state: WifiProvisionState,
+    onNameChange: (String) -> Unit,
+    onConfirmBind: (overwriteExisting: Boolean) -> Boolean,
+    onDismiss: () -> Unit
+) {
+    val isDuplicate = !state.softApBindDuplicateDeviceName.isNullOrBlank()
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = PureWhiteSurface,
+        icon = {
+            Icon(
+                imageVector = Icons.Filled.CloudDone,
+                contentDescription = null,
+                tint = ProvisionedGreen,
+                modifier = Modifier.size(32.dp)
+            )
+        },
+        title = {
+            Text(
+                text = "外网已恢复 · 绑定设备",
+                style = MaterialTheme.typography.titleMedium,
+                color = InkBlack
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Surface(
+                    color = ProvisionedGreenBg,
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, ProvisionedGreenBorder),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "当前网络：${state.restoredNetworkSummary.ifBlank { "外网已连接" }}（可正常通信绑定）",
+                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                        color = ProvisionedGreen,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                    )
+                }
+
+                Surface(
+                    color = SoftSurfaceVariant,
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, SubtleBorder),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        DetailRow(
+                            "设备 UID",
+                            state.connectedUid.ifBlank { EspProvisionCredentialsProvider.DEV_DEFAULT_UID },
+                            mono = true
+                        )
+                        DetailRow("厂商信息", state.connectedVendor.ifBlank { IST_VENDOR_NAME })
+                        DetailRow("已配 Wi-Fi", state.targetSsid.trim())
+                    }
+                }
+
+                OutlinedTextField(
+                    value = state.softApBindDeviceName,
+                    onValueChange = onNameChange,
+                    label = { Text("设备名称 *") },
+                    placeholder = { Text("例如：大厅 1 号广告机") },
+                    singleLine = true,
+                    isError = state.softApBindNameError != null,
+                    supportingText = state.softApBindNameError?.let { err -> { Text(err) } },
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = TechBlue,
+                        unfocusedBorderColor = SubtleBorder
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("softap_bind_name_input")
+                )
+
+                if (isDuplicate) {
+                    Surface(
+                        color = PendingAmberBg,
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, PendingAmberBorder),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "该 UID 已绑定设备「${state.softApBindDuplicateDeviceName}」，确认绑定将更新其名称与 Wi-Fi 配网记录。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = InkBlack,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onConfirmBind(isDuplicate) },
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = TechBlue,
+                    contentColor = PureWhiteSurface
+                ),
+                modifier = Modifier
+                    .height(44.dp)
+                    .testTag("softap_bind_confirm_button")
+            ) {
+                Text(if (isDuplicate) "覆盖并绑定" else "确认绑定设备")
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier
+                    .height(44.dp)
+                    .testTag("softap_bind_later_button")
+            ) {
+                Text("暂不绑定", color = MutedInk)
+            }
+        }
+    )
 }
 
 @Composable

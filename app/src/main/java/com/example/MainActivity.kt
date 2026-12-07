@@ -384,6 +384,13 @@ fun ProvisionerApp(viewModel: ProvisionerViewModel) {
                         onProvisionProgress = viewModel::onEspProvisionProgress,
                         onProvisionSuccess = viewModel::onEspProvisionSuccess,
                         onProvisionFailed = viewModel::onEspProvisionFailed,
+                        onSoftApNetworkRestored = viewModel::onSoftApNetworkRestored,
+                        onSoftApNetworkRestoreTimeout = viewModel::onSoftApNetworkRestoreTimeout,
+                        onRetrySoftApNetworkCheck = viewModel::retrySoftApNetworkCheck,
+                        onOpenSoftApBindDialog = viewModel::openSoftApBindDialog,
+                        onDismissSoftApBindDialog = viewModel::dismissSoftApBindDialog,
+                        onSoftApBindDeviceNameChange = viewModel::updateSoftApBindDeviceName,
+                        onConfirmSoftApBind = viewModel::confirmSoftApBindDevice,
                         onResetFlow = viewModel::resetEspProvisionFlow,
                         onGoToDevices = { viewModel.selectTab(AppTab.DEVICES) }
                     )

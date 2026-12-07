@@ -365,10 +365,10 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `esp qr parser defaults omitted security to SEC_2 and validates PROV naming`() {
-        val devSoftApQr = """{"ver":"v1","name":"PROV_A1B2C3","username":"wifiprov","pop":"abcd1234","transport":"softap"}"""
+    fun `esp qr parser defaults omitted security to SEC_2 and validates EP1 naming`() {
+        val devSoftApQr = """{"ver":"v1","name":"EP1_A1B2C3","username":"wifiprov","pop":"abcd1234","transport":"softap"}"""
         val devRes = EspQrPayloadParser.parse(devSoftApQr).getOrThrow()
-        assertEquals("PROV_A1B2C3", devRes.deviceName)
+        assertEquals("EP1_A1B2C3", devRes.deviceName)
         assertEquals(EspTransportMode.SOFTAP, devRes.transport)
         assertEquals(EspSecurityMode.SEC_2, devRes.security)
         assertEquals("wifiprov", devRes.username)
@@ -376,9 +376,9 @@ class ExampleRobolectricTest {
         assertEquals("", devRes.softApPassword)
         assertTrue(devRes.validationWarnings.isEmpty())
 
-        val bleNoSecQr = """{"ver":"v1","name":"PROV_8812AB","pop":"abcd1234","transport":"ble"}"""
+        val bleNoSecQr = """{"ver":"v1","name":"EP1_8812AB","pop":"abcd1234","transport":"ble"}"""
         val bleRes = EspQrPayloadParser.parse(bleNoSecQr).getOrThrow()
-        assertEquals("PROV_8812AB", bleRes.deviceName)
+        assertEquals("EP1_8812AB", bleRes.deviceName)
         assertEquals(EspTransportMode.BLE, bleRes.transport)
         assertEquals(EspSecurityMode.SEC_2, bleRes.security)
 
@@ -386,7 +386,7 @@ class ExampleRobolectricTest {
         val sec1Res = EspQrPayloadParser.parse(explicitSec1Qr).getOrThrow()
         assertEquals(EspSecurityMode.SEC_1, sec1Res.security)
         assertEquals("ap_pwd_123", sec1Res.softApPassword)
-        assertTrue(sec1Res.validationWarnings.any { it.contains("PROV_") })
+        assertTrue(sec1Res.validationWarnings.any { it.contains("EP1_") })
 
         assertTrue(EspQrPayloadParser.parse("{}").isFailure)
         assertTrue(EspQrPayloadParser.parse("invalid").isFailure)
@@ -398,8 +398,9 @@ class ExampleRobolectricTest {
         val vm1 = ProvisionerViewModel(ProvisioningRepository(context))
 
         // 1. Apply QR config & test Security 2 validation
+        assertEquals("EP1_", vm1.wifiProvision.value.blePrefix)
         val qrCfg = EspQrPayloadParser.parse(
-            """{"ver":"v1","name":"PROV_998877","pop":"ist2026","transport":"ble","security":2,"username":" "}"""
+            """{"ver":"v1","name":"EP1_998877","pop":"ist2026","transport":"ble","security":2,"username":" "}"""
         ).getOrThrow()
         vm1.applyEspQrConfig(qrCfg)
         vm1.updateEspUsername(" ")
@@ -413,7 +414,7 @@ class ExampleRobolectricTest {
 
         // 2. Discover BLE peripheral & connect
         val bleItem = EspBleDeviceItem(
-            name = "PROV_998877",
+            name = "EP1_998877",
             macAddress = "AA:BB:CC:DD:EE:01",
             primaryServiceUuid = "021aff51-0382-4aea-bff4-6b3f1c5adfb4",
             rssi = -48
@@ -479,29 +480,29 @@ class ExampleRobolectricTest {
 
         val scanned = listOf(
             ScannedWifiNetwork("ChinaNet-5G", -42, 5180, true, "WPA2"),
-            ScannedWifiNetwork("PROV_8812AB", -65, 2412, false, "开放"),
+            ScannedWifiNetwork("EP1_8812AB", -65, 2412, false, "开放"),
             ScannedWifiNetwork("Office_WiFi", -48, 2437, true, "WPA2"),
             ScannedWifiNetwork("IST_Display_01", -55, 2462, true, "WPA2")
         )
         val sorted = WifiScannerHelper.prioritizeSoftApNetworks(scanned)
 
-        assertEquals(listOf("PROV_8812AB", "IST_Display_01", "ChinaNet-5G", "Office_WiFi"), sorted.map { it.ssid })
+        assertEquals(listOf("EP1_8812AB", "IST_Display_01", "ChinaNet-5G", "Office_WiFi"), sorted.map { it.ssid })
 
         val suffixed = WifiScannerHelper.prioritizeSoftApNetworks(
             listOf(
-                ScannedWifiNetwork("PROV_111111", -45, 2412, false, "开放"),
-                ScannedWifiNetwork("PROV_A1B2C3", -65, 2412, false, "开放")
+                ScannedWifiNetwork("EP1_111111", -45, 2412, false, "开放"),
+                ScannedWifiNetwork("EP1_A1B2C3", -65, 2412, false, "开放")
             ),
             suffixFilter = "a1b2c3"
         )
-        assertEquals("PROV_A1B2C3", suffixed.first().ssid)
+        assertEquals("EP1_A1B2C3", suffixed.first().ssid)
 
         vm.selectEspTransport(EspTransportMode.SOFTAP)
         val picked = sorted[0]
         vm.updateEspSoftApSsid(picked.ssid)
         if (!picked.isSecured) vm.updateEspSoftApPassword("")
 
-        assertEquals("PROV_8812AB", vm.wifiProvision.value.softApSsid)
+        assertEquals("EP1_8812AB", vm.wifiProvision.value.softApSsid)
         assertEquals("", vm.wifiProvision.value.softApPassword)
     }
 
@@ -529,19 +530,19 @@ class ExampleRobolectricTest {
         assertEquals("大厅屏", istJson.deviceName)
 
         // 4. ESP BLE QR rejected cleanly when scanning exclusively for router Wi-Fi credentials
-        val bleQrText = """{"ver":"v1","name":"PROV_BLE_01","pop":"abcd1234","transport":"ble"}"""
+        val bleQrText = """{"ver":"v1","name":"EP1_BLE_01","pop":"abcd1234","transport":"ble"}"""
         val bleParsed = ProvisionQrParser.parseAny(bleQrText).getOrThrow() as ParsedProvisionQr.EspProvisioning
         assertEquals(EspTransportMode.BLE, bleParsed.config.transport)
-        assertEquals("PROV_BLE_01", bleParsed.config.deviceName)
+        assertEquals("EP1_BLE_01", bleParsed.config.deviceName)
         assertTrue(ProvisionQrParser.parseWifiCredentials(bleQrText).isFailure)
 
         // 5. ESP SoftAP QR with target Wi-Fi prefill
         val softApQr = ProvisionQrParser.parseAny(
-            """{"ver":"v1","name":"PROV_AP_99","pop":"9999","transport":"softap","password":"ap123456","targetSsid":"Router24G"}"""
+            """{"ver":"v1","name":"EP1_AP_99","pop":"9999","transport":"softap","password":"ap123456","targetSsid":"Router24G"}"""
         ).getOrThrow() as ParsedProvisionQr.EspProvisioning
         vm.applyEspQrConfig(softApQr.config)
         assertEquals(EspTransportMode.SOFTAP, vm.wifiProvision.value.transport)
-        assertEquals("PROV_AP_99", vm.wifiProvision.value.softApSsid)
+        assertEquals("EP1_AP_99", vm.wifiProvision.value.softApSsid)
         assertEquals("ap123456", vm.wifiProvision.value.softApPassword)
         assertEquals("Router24G", vm.wifiProvision.value.targetSsid)
 
@@ -619,7 +620,7 @@ class ExampleRobolectricTest {
 
         // UID and vendor are acquired directly from ESP32S31 /proto-ver upon connection (no user UID input)
         vm.proceedEspToConnectStep()
-        vm.setEspConnecting("PROV_A1B2C3", "SOFTAP:PROV_A1B2C3")
+        vm.setEspConnecting("EP1_A1B2C3", "SOFTAP:EP1_A1B2C3")
         vm.onEspDeviceConnected(protoInfo)
         assertEquals("1D557AD1030010", vm.wifiProvision.value.connectedUid)
         assertEquals("IST", vm.wifiProvision.value.connectedVendor)
@@ -687,10 +688,10 @@ class ExampleRobolectricTest {
             """{"prov":{"ver":"v1.1","sec_ver":2,"sec_patch_ver":1,"cap":["wifi_scan"]},"ist":{"cap":["1D557AD1030010","IST"]}}"""
         )
         vm.selectEspTransport(EspTransportMode.SOFTAP)
-        vm.updateEspSoftApSsid("PROV_A1B2C3")
+        vm.updateEspSoftApSsid("EP1_A1B2C3")
         vm.updateEspDeviceAlias("大厅前台屏")
         assertTrue(vm.proceedEspToConnectStep())
-        vm.setEspConnecting("PROV_A1B2C3", "SOFTAP:PROV_A1B2C3")
+        vm.setEspConnecting("EP1_A1B2C3", "SOFTAP:EP1_A1B2C3")
         vm.onEspDeviceConnected(protoInfo)
         assertEquals(WifiProvisionStep.WIFI_CONFIG, vm.wifiProvision.value.step)
 
@@ -725,10 +726,85 @@ class ExampleRobolectricTest {
         assertEquals(EspProvisionPhase.COMPLETED, vm.wifiProvision.value.provisionPhase)
         assertFalse(vm.wifiProvision.value.isProvisioning)
         assertNull(vm.wifiProvision.value.errorMessage)
+        // SoftAP provisioning defers device binding until external network returns
+        assertTrue(vm.devices.value.isEmpty())
+        assertTrue(vm.wifiProvision.value.isWaitingForNetworkRestore)
+        assertFalse(vm.wifiProvision.value.showSoftApBindDialog)
+        assertEquals(1, vm.logs.value.count { it.type == NfcLogType.WRITE_WIFI })
+        assertEquals(1, vm.logs.value.count { it.type == NfcLogType.ERROR })
+
+        // Once phone exits SoftAP and external network is restored, Bind dialog auto-pops
+        vm.onSoftApNetworkRestored("Wi-Fi（IST_Office_24G）")
+        assertTrue(vm.wifiProvision.value.isNetworkRestored)
+        assertTrue(vm.wifiProvision.value.showSoftApBindDialog)
+        assertTrue(vm.confirmSoftApBindDevice())
+
+        assertFalse(vm.wifiProvision.value.showSoftApBindDialog)
         assertEquals(1, vm.devices.value.size)
         assertEquals("大厅前台屏", vm.devices.value.first().name)
         assertEquals("ist12345678", vm.devices.value.first().wifiPassword)
-        assertEquals(1, vm.logs.value.count { it.type == NfcLogType.WRITE_WIFI })
-        assertEquals(1, vm.logs.value.count { it.type == NfcLogType.ERROR })
+        assertEquals(1, vm.logs.value.count { it.type == NfcLogType.READ_UID })
+    }
+
+    @Test
+    fun `SoftAP blocks device binding while offline, pops bind dialog when network returns, and persists across restart`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val vm1 = ProvisionerViewModel(ProvisioningRepository(context))
+
+        val protoInfo = EspProtoVerParser.parse(
+            """{"prov":{"ver":"v1.1","sec_ver":2,"sec_patch_ver":1,"cap":["wifi_scan"]},"ist":{"cap":["1D557AD1030010","IST"]}}"""
+        )
+        vm1.selectEspTransport(EspTransportMode.SOFTAP)
+        vm1.updateEspSoftApSsid("EP1_8812AB")
+        assertTrue(vm1.proceedEspToConnectStep())
+        vm1.setEspConnecting("EP1_8812AB", "SOFTAP:EP1_8812AB")
+        vm1.onEspDeviceConnected(protoInfo)
+        vm1.updateEspTargetSsid("IST_Lobby")
+        vm1.updateEspTargetPassword("12345678")
+        assertTrue(vm1.prepareEspWifiProvision())
+        vm1.onEspProvisionSuccess()
+
+        // 1. While still waiting or after network-restore timeout (offline), bind dialog must NOT open and confirm must fail
+        assertFalse(vm1.wifiProvision.value.showSoftApBindDialog)
+        assertFalse(vm1.wifiProvision.value.isNetworkRestored)
+        vm1.openSoftApBindDialog()
+        assertFalse(vm1.wifiProvision.value.showSoftApBindDialog)
+        assertFalse(vm1.confirmSoftApBindDevice())
+        assertTrue(vm1.devices.value.isEmpty())
+
+        vm1.onSoftApNetworkRestoreTimeout()
+        assertFalse(vm1.wifiProvision.value.isWaitingForNetworkRestore)
+        assertTrue(vm1.wifiProvision.value.networkCheckTimedOut)
+        assertFalse(vm1.wifiProvision.value.showSoftApBindDialog)
+
+        // 2. Retry network check -> external network restored -> bind dialog pops up automatically
+        vm1.retrySoftApNetworkCheck()
+        assertTrue(vm1.wifiProvision.value.isWaitingForNetworkRestore)
+        vm1.onSoftApNetworkRestored("移动数据网络")
+        assertTrue(vm1.wifiProvision.value.isNetworkRestored)
+        assertTrue(vm1.wifiProvision.value.showSoftApBindDialog)
+
+        // 3. Dismiss & reopen manually, validate empty name, then confirm bind
+        vm1.dismissSoftApBindDialog()
+        assertFalse(vm1.wifiProvision.value.showSoftApBindDialog)
+        vm1.openSoftApBindDialog()
+        assertTrue(vm1.wifiProvision.value.showSoftApBindDialog)
+
+        vm1.updateSoftApBindDeviceName("   ")
+        assertFalse(vm1.confirmSoftApBindDevice())
+        assertNotNull(vm1.wifiProvision.value.softApBindNameError)
+
+        vm1.updateSoftApBindDeviceName("大堂电子水牌")
+        assertTrue(vm1.confirmSoftApBindDevice())
+        assertFalse(vm1.wifiProvision.value.showSoftApBindDialog)
+        assertEquals(1, vm1.devices.value.size)
+
+        // 4. Verify persistence across simulated app restart
+        val vm2 = ProvisionerViewModel(ProvisioningRepository(context))
+        assertEquals(1, vm2.devices.value.size)
+        val restored = vm2.devices.value.first()
+        assertEquals("大堂电子水牌", restored.name)
+        assertEquals("IST_Lobby", restored.wifiSsid)
+        assertEquals(ProvisionStatus.PROVISIONED, restored.status)
     }
 }

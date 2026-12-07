@@ -13,6 +13,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.wifi.WifiManager
 import android.net.wifi.WifiNetworkSpecifier
 import android.os.Build
 import android.os.Handler
@@ -373,6 +374,9 @@ object EspProvisionHelper {
     private const val SOFTAP_CONNECT_TIMEOUT_MS = 25_000L
     private const val STATUS_POLL_INTERVAL_MS = 2_000L
     private const val MAX_STATUS_POLL_ATTEMPTS = 15
+    private const val NETWORK_RESTORE_SETTLE_MS = 350L
+    private const val NETWORK_RESTORE_FALLBACK_MS = 2_500L
+    private const val NETWORK_RESTORE_TIMEOUT_MS = 12_000L
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val discoveredBluetoothDevices = linkedMapOf<String, BluetoothDevice>()
@@ -387,6 +391,18 @@ object EspProvisionHelper {
     private var softApNetworkCallback: ConnectivityManager.NetworkCallback? = null
     private var softApTimeoutRunnable: Runnable? = null
     private var statusPollRunnable: Runnable? = null
+
+    private var restoreNetworkCm: ConnectivityManager? = null
+    private var restoreNetworkCallback: ConnectivityManager.NetworkCallback? = null
+    private var restoreFallbackRunnable: Runnable? = null
+    private var restoreTimeoutRunnable: Runnable? = null
+    private var restoreMonitorToken: Int = 0
+
+    data class ExternalNetworkStatus(
+        val isAvailable: Boolean,
+        val isValidated: Boolean,
+        val transportLabel: String
+    )
 
     private data class ConnectionCallbacks(
         val onConnected: (EspProtoVerInfo) -> Unit,
@@ -1158,6 +1174,173 @@ object EspProvisionHelper {
         releaseSoftApNetworkBinding()
         runCatching { activeDevice?.disconnectDevice() }
         activeDevice = null
+    }
+
+    @Suppress("DEPRECATION")
+    fun checkExternalNetworkStatus(
+        context: Context,
+        softApSsid: String = ""
+    ): ExternalNetworkStatus {
+        val appContext = context.applicationContext
+        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return ExternalNetworkStatus(false, false, "网络服务不可用")
+
+        val activeNet = cm.activeNetwork
+            ?: return ExternalNetworkStatus(false, false, "正在退出热点并切换网络")
+        val caps = cm.getNetworkCapabilities(activeNet)
+            ?: return ExternalNetworkStatus(false, false, "正在等待网络能力就绪")
+
+        val isWifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+        val isCellular = caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+        val isEthernet = caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+        val hasExternalTransport = isWifi || isCellular || isEthernet
+
+        val hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        val notSuspended = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED)
+        } else {
+            true
+        }
+        val isValidated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+
+        val currentWifiSsid = if (isWifi) {
+            runCatching {
+                val wm = appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                wm?.connectionInfo?.ssid
+                    ?.trim()
+                    ?.removePrefix("\"")
+                    ?.removeSuffix("\"")
+                    ?.takeIf { it.isNotBlank() && !it.equals("<unknown ssid>", ignoreCase = true) }
+            }.getOrNull().orEmpty()
+        } else {
+            ""
+        }
+
+        val targetSoftAp = softApSsid.trim()
+        val isStillOnSoftAp = isWifi && (
+            (targetSoftAp.isNotEmpty() && currentWifiSsid.equals(targetSoftAp, ignoreCase = true)) ||
+                ((currentWifiSsid.startsWith("EP1_", ignoreCase = true) ||
+                    currentWifiSsid.startsWith("PROV_", ignoreCase = true)) && !isValidated)
+            )
+        if (isStillOnSoftAp) {
+            return ExternalNetworkStatus(
+                isAvailable = false,
+                isValidated = false,
+                transportLabel = "仍处于设备热点「${currentWifiSsid.ifBlank { targetSoftAp }}」"
+            )
+        }
+
+        if (!hasInternet || !notSuspended || !hasExternalTransport) {
+            return ExternalNetworkStatus(false, false, "等待切回可上网网络")
+        }
+
+        val label = when {
+            isWifi && currentWifiSsid.isNotBlank() -> "Wi-Fi（$currentWifiSsid）"
+            isWifi -> "Wi-Fi 外网"
+            isCellular -> "移动数据网络"
+            isEthernet -> "有线网络"
+            else -> "外部网络"
+        }
+        return ExternalNetworkStatus(
+            isAvailable = true,
+            isValidated = isValidated,
+            transportLabel = label
+        )
+    }
+
+    fun startNetworkRestoreMonitor(
+        context: Context,
+        softApSsid: String = "",
+        onRestored: (String) -> Unit,
+        onTimeout: () -> Unit
+    ) {
+        stopNetworkRestoreMonitor()
+        val appContext = context.applicationContext
+        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        if (cm == null) {
+            mainHandler.post { onTimeout() }
+            return
+        }
+
+        val token = ++restoreMonitorToken
+        val completeIfValidToken: (String) -> Unit = { label ->
+            if (restoreMonitorToken == token) {
+                stopNetworkRestoreMonitor()
+                onRestored(label)
+            }
+        }
+
+        val initial = checkExternalNetworkStatus(appContext, softApSsid)
+        if (initial.isAvailable && initial.isValidated) {
+            val settled = Runnable { completeIfValidToken(initial.transportLabel) }
+            restoreFallbackRunnable = settled
+            mainHandler.postDelayed(settled, NETWORK_RESTORE_SETTLE_MS)
+            return
+        }
+
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                mainHandler.post {
+                    if (restoreMonitorToken != token) return@post
+                    val status = checkExternalNetworkStatus(appContext, softApSsid)
+                    if (status.isAvailable && status.isValidated) {
+                        completeIfValidToken(status.transportLabel)
+                    }
+                }
+            }
+
+            override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                mainHandler.post {
+                    if (restoreMonitorToken != token) return@post
+                    val status = checkExternalNetworkStatus(appContext, softApSsid)
+                    if (status.isAvailable && status.isValidated) {
+                        completeIfValidToken(status.transportLabel)
+                    }
+                }
+            }
+        }
+
+        restoreNetworkCm = cm
+        restoreNetworkCallback = callback
+        runCatching { cm.registerDefaultNetworkCallback(callback) }
+
+        val fallback = Runnable {
+            if (restoreMonitorToken != token) return@Runnable
+            val status = checkExternalNetworkStatus(appContext, softApSsid)
+            if (status.isAvailable) {
+                completeIfValidToken(status.transportLabel)
+            }
+        }
+        restoreFallbackRunnable = fallback
+        mainHandler.postDelayed(fallback, NETWORK_RESTORE_FALLBACK_MS)
+
+        val timeoutTask = Runnable {
+            if (restoreMonitorToken != token) return@Runnable
+            val status = checkExternalNetworkStatus(appContext, softApSsid)
+            if (status.isAvailable) {
+                completeIfValidToken(status.transportLabel)
+            } else {
+                stopNetworkRestoreMonitor()
+                onTimeout()
+            }
+        }
+        restoreTimeoutRunnable = timeoutTask
+        mainHandler.postDelayed(timeoutTask, NETWORK_RESTORE_TIMEOUT_MS)
+    }
+
+    fun stopNetworkRestoreMonitor() {
+        restoreMonitorToken++
+        restoreFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+        restoreFallbackRunnable = null
+        restoreTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        restoreTimeoutRunnable = null
+        val cm = restoreNetworkCm
+        val cb = restoreNetworkCallback
+        restoreNetworkCallback = null
+        restoreNetworkCm = null
+        if (cm != null && cb != null) {
+            runCatching { cm.unregisterNetworkCallback(cb) }
+        }
     }
 
     private fun cancelStatusPolling() {
