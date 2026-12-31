@@ -97,6 +97,7 @@ import com.example.model.WifiScanState
 import com.example.ui.components.DetailRow
 import com.example.ui.components.ErrorBanner
 import com.example.ui.components.QrScannerDialog
+import com.example.ui.components.TimeZoneFieldSection
 import com.example.ui.components.WifiAutoScanSection
 import com.example.ui.components.WifiPickerDialog
 import com.example.ui.theme.InkBlack
@@ -148,6 +149,7 @@ fun WifiProvisionScreen(
     onDeviceWifiFailed: (String) -> Unit,
     onTargetSsidChange: (String) -> Unit,
     onTargetPasswordChange: (String) -> Unit,
+    onTargetTimeZoneChange: (String) -> Unit = {},
     onPrepareProvision: () -> Boolean,
     onProvisionProgress: (EspProvisionPhase) -> Unit,
     onProvisionSuccess: () -> Unit,
@@ -1690,6 +1692,14 @@ fun WifiProvisionScreen(
                                         .testTag("wifi_prov_target_password_input")
                                 )
 
+                                TimeZoneFieldSection(
+                                    timeZone = state.targetTimeZone,
+                                    errorMessage = state.timeZoneError,
+                                    enabled = !state.isProvisioning,
+                                    testTagPrefix = "wifi_prov_tz",
+                                    onTimeZoneChange = onTargetTimeZoneChange
+                                )
+
                                 if (state.isProvisioning) {
                                     Surface(
                                         color = TechBlueContainer,
@@ -1717,7 +1727,7 @@ fun WifiProvisionScreen(
                                                     .clip(RoundedCornerShape(3.dp))
                                             )
                                             Text(
-                                                text = "正在通过 Sec2 加密会话发送 SetConfig(uid/vendor/ts) -> Apply -> 状态轮询，电子纸屏幕将保持静止直到配网完成。",
+                                                text = "正在通过 Sec2 加密会话发送 SetConfig(uid/vendor/ts/tz) -> Apply -> 状态轮询，电子纸屏幕将保持静止直到配网完成。",
                                                 style = MaterialTheme.typography.bodySmall,
                                                 color = MutedInk
                                             )
@@ -1748,6 +1758,7 @@ fun WifiProvisionScreen(
                                             password = state.targetPassword,
                                             uid = effectiveUid,
                                             vendor = effectiveVendor,
+                                            timeZone = state.targetTimeZone,
                                             onProgress = onProvisionProgress,
                                             onSuccess = {
                                                 EspProvisionHelper.disconnectAndRelease()

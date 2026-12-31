@@ -17,6 +17,8 @@ import com.example.model.EspSecurityMode
 import com.example.model.EspTransportMode
 import com.example.model.EspWifiApItem
 import com.example.model.IST_VENDOR_NAME
+import com.example.model.NFC_PROVISION_MAX_TLV_BYTES
+import com.example.model.TimeZoneHelper
 import com.example.model.NdefPayloadFormat
 import com.example.model.NfcAvailability
 import com.example.model.NfcLogEntry
@@ -343,6 +345,12 @@ class ProvisionerViewModel(
         }
     }
 
+    fun updateProvisionTimeZone(timeZone: String) {
+        _provisionDialog.update {
+            it.copy(timeZone = timeZone, timeZoneError = null, writeError = null)
+        }
+    }
+
     fun applyScannedWifiToProvisionDialog(ssid: String, password: String) {
         _provisionDialog.update {
             it.copy(
@@ -373,6 +381,7 @@ class ProvisionerViewModel(
         val trimmedSsid = state.ssid.trim()
         var ssidErr: String? = null
         var pwdErr: String? = null
+        val tzErr = TimeZoneHelper.validate(state.timeZone)
 
         if (trimmedSsid.isEmpty()) {
             ssidErr = "请输入 Wi-Fi 名称 (SSID)"
@@ -381,9 +390,9 @@ class ProvisionerViewModel(
             pwdErr = "Wi-Fi 密码至少需要 8 位字符（无密码开放网络可留空）"
         }
 
-        if (ssidErr != null || pwdErr != null) {
+        if (ssidErr != null || pwdErr != null || tzErr != null) {
             _provisionDialog.update {
-                it.copy(ssidError = ssidErr, passwordError = pwdErr)
+                it.copy(ssidError = ssidErr, passwordError = pwdErr, timeZoneError = tzErr)
             }
             return
         }
@@ -392,13 +401,14 @@ class ProvisionerViewModel(
             format = state.format,
             ssid = trimmedSsid,
             password = state.password,
-            uid = device.uid
+            uid = device.uid,
+            timeZone = state.timeZone
         )
         val footprint = PayloadBuilder.calculateFootprint(payload)
-        if (!footprint.isWithinCapacity) {
+        if (footprint.eepromUsedBytes > NFC_PROVISION_MAX_TLV_BYTES || !footprint.isWithinCapacity) {
             _provisionDialog.update {
                 it.copy(
-                    writeError = "报文占用 (${footprint.eepromUsedBytes} B) 超出 FM11NT083C 888 Bytes 用户区上限，请缩短输入或切换格式"
+                    writeError = "报文含 TLV 封装 (${footprint.eepromUsedBytes} B) 超出 $NFC_PROVISION_MAX_TLV_BYTES Bytes 协议上限，请缩短输入或切换格式"
                 )
             }
             return
@@ -410,6 +420,7 @@ class ProvisionerViewModel(
                 step = ProvisionStep.WAITING_TAP,
                 ssidError = null,
                 passwordError = null,
+                timeZoneError = null,
                 writeError = null
             )
         }
@@ -431,7 +442,8 @@ class ProvisionerViewModel(
             format = state.format,
             ssid = state.ssid.trim(),
             password = state.password,
-            uid = device.uid
+            uid = device.uid,
+            timeZone = state.timeZone
         )
     }
 
@@ -470,7 +482,10 @@ class ProvisionerViewModel(
                         type = NfcLogType.WRITE_WIFI,
                         uid = device.uid,
                         deviceName = device.name,
-                        summary = "写入 Wi-Fi「${state.ssid.trim()}」成功 (${state.format.label})",
+                        summary = buildString {
+                            append("写入 Wi-Fi「${state.ssid.trim()}」成功 (${state.format.label})")
+                            result.diagnostics?.takeIf { it.isNotBlank() }?.let { append(" $it") }
+                        },
                         payload = result.payload,
                         byteCount = result.ndefMessageBytes,
                         isSuccess = true,
@@ -840,6 +855,12 @@ class ProvisionerViewModel(
         _snackbarMessage.value = "已扫码填入 Wi-Fi「${ssid.trim()}」"
     }
 
+    fun updateQuickProvisionTimeZone(timeZone: String) {
+        _quickProvision.update {
+            it.copy(timeZone = timeZone, timeZoneError = null, writeError = null)
+        }
+    }
+
     fun updateQuickProvisionFormat(format: NdefPayloadFormat) {
         _preferredFormat.value = format
         repository.savePreferredFormat(format)
@@ -861,6 +882,7 @@ class ProvisionerViewModel(
         var nameErr: String? = null
         var ssidErr: String? = null
         var pwdErr: String? = null
+        val tzErr = TimeZoneHelper.validate(state.timeZone)
 
         if (trimmedName.isEmpty()) {
             nameErr = "请输入设备名称"
@@ -872,9 +894,14 @@ class ProvisionerViewModel(
             pwdErr = "Wi-Fi 密码至少需要 8 位字符（无密码开放网络可留空）"
         }
 
-        if (nameErr != null || ssidErr != null || pwdErr != null) {
+        if (nameErr != null || ssidErr != null || pwdErr != null || tzErr != null) {
             _quickProvision.update {
-                it.copy(nameError = nameErr, ssidError = ssidErr, passwordError = pwdErr)
+                it.copy(
+                    nameError = nameErr,
+                    ssidError = ssidErr,
+                    passwordError = pwdErr,
+                    timeZoneError = tzErr
+                )
             }
             return
         }
@@ -883,13 +910,14 @@ class ProvisionerViewModel(
             format = state.format,
             ssid = trimmedSsid,
             password = state.password,
-            uid = "04:E2:8A:19:4C:72:01"
+            uid = "04:E2:8A:19:4C:72:01",
+            timeZone = state.timeZone
         )
         val footprint = PayloadBuilder.calculateFootprint(samplePayload)
-        if (!footprint.isWithinCapacity) {
+        if (footprint.eepromUsedBytes > NFC_PROVISION_MAX_TLV_BYTES || !footprint.isWithinCapacity) {
             _quickProvision.update {
                 it.copy(
-                    writeError = "报文占用 (${footprint.eepromUsedBytes} B) 超出 FM11NT083C 888 Bytes 用户区上限，请缩短输入或切换格式"
+                    writeError = "报文含 TLV 封装 (${footprint.eepromUsedBytes} B) 超出 $NFC_PROVISION_MAX_TLV_BYTES Bytes 协议上限，请缩短输入或切换格式"
                 )
             }
             return
@@ -903,6 +931,7 @@ class ProvisionerViewModel(
                 nameError = null,
                 ssidError = null,
                 passwordError = null,
+                timeZoneError = null,
                 writeError = null
             )
         }
@@ -923,6 +952,7 @@ class ProvisionerViewModel(
                 deviceName = "",
                 ssid = state.ssid,
                 password = state.password,
+                timeZone = state.timeZone,
                 format = state.format,
                 overwriteExisting = state.overwriteExisting,
                 step = QuickProvisionStep.FORM
@@ -1038,10 +1068,13 @@ class ProvisionerViewModel(
                         type = NfcLogType.WRITE_WIFI,
                         uid = result.uid,
                         deviceName = savedDevice.name,
-                        summary = if (isExistingUpdated) {
-                            "一键覆盖更新「${savedDevice.name}」并写入 Wi-Fi「$targetSsid」(${state.format.label})"
-                        } else {
-                            "一键绑定并写入 Wi-Fi「$targetSsid」成功 (${state.format.label})"
+                        summary = buildString {
+                            if (isExistingUpdated) {
+                                append("一键覆盖更新「${savedDevice.name}」并写入 Wi-Fi「$targetSsid」(${state.format.label})")
+                            } else {
+                                append("一键绑定并写入 Wi-Fi「$targetSsid」成功 (${state.format.label})")
+                            }
+                            result.diagnostics?.takeIf { it.isNotBlank() }?.let { append(" $it") }
                         },
                         payload = result.payload,
                         byteCount = result.ndefMessageBytes,
@@ -1075,7 +1108,8 @@ class ProvisionerViewModel(
                         format = state.format,
                         ssid = targetSsid,
                         password = state.password,
-                        uid = errUid
+                        uid = errUid,
+                        timeZone = state.timeZone
                     )
                 } else {
                     null
@@ -1403,11 +1437,18 @@ class ProvisionerViewModel(
         }
     }
 
+    fun updateEspTargetTimeZone(timeZone: String) {
+        _wifiProvision.update {
+            it.copy(targetTimeZone = timeZone, timeZoneError = null, errorMessage = null)
+        }
+    }
+
     fun prepareEspWifiProvision(): Boolean {
         val state = _wifiProvision.value
         val trimmedSsid = state.targetSsid.trim()
         var ssidErr: String? = null
         var pwdErr: String? = null
+        val tzErr = TimeZoneHelper.validate(state.targetTimeZone)
 
         if (trimmedSsid.isEmpty()) {
             ssidErr = "请选择或输入目标 Wi-Fi 名称 (SSID)"
@@ -1416,9 +1457,9 @@ class ProvisionerViewModel(
             pwdErr = "Wi-Fi 密码至少需要 8 位字符（无密码开放网络可留空）"
         }
 
-        if (ssidErr != null || pwdErr != null) {
+        if (ssidErr != null || pwdErr != null || tzErr != null) {
             _wifiProvision.update {
-                it.copy(ssidError = ssidErr, passwordError = pwdErr)
+                it.copy(ssidError = ssidErr, passwordError = pwdErr, timeZoneError = tzErr)
             }
             return false
         }
@@ -1428,6 +1469,7 @@ class ProvisionerViewModel(
                 targetSsid = trimmedSsid,
                 ssidError = null,
                 passwordError = null,
+                timeZoneError = null,
                 isProvisioning = true,
                 provisionPhase = EspProvisionPhase.HANDSHAKING_SEC2,
                 errorMessage = null
@@ -1458,6 +1500,7 @@ class ProvisionerViewModel(
         }
         val logUid = effectiveUid.ifBlank { deviceUidKey }
         val vendorName = state.connectedVendor.ifBlank { IST_VENDOR_NAME }
+        val effectiveTz = state.targetTimeZone.ifBlank { TimeZoneHelper.defaultTimeZoneId() }
 
         // Note: Logs strictly exclude Sec2 username, PoP, and session keys
         val (logHex, logAscii) = EspProvisionHelper.buildLogHexAndAscii(
@@ -1467,7 +1510,8 @@ class ProvisionerViewModel(
             ssid = trimmedSsid,
             password = state.targetPassword,
             uid = logUid,
-            vendor = vendorName
+            vendor = vendorName,
+            tz = effectiveTz
         )
         appendLog(
             NfcLogEntry(
@@ -1476,8 +1520,8 @@ class ProvisionerViewModel(
                 type = NfcLogType.WRITE_WIFI,
                 uid = logUid,
                 deviceName = finalDeviceName,
-                summary = "[${state.transport.shortLabel}] 无线配网写入 Wi-Fi「$trimmedSsid」成功 (${state.security.label})",
-                payload = "ESP_${state.transport.shortLabel} | SSID=$trimmedSsid | UID=$logUid | VENDOR=$vendorName",
+                summary = "[${state.transport.shortLabel}] 无线配网写入 Wi-Fi「$trimmedSsid」成功 (${state.security.label} · TZ=$effectiveTz)",
+                payload = "ESP_${state.transport.shortLabel} | SSID=$trimmedSsid | UID=$logUid | VENDOR=$vendorName | TZ=$effectiveTz",
                 byteCount = trimmedSsid.toByteArray().size + state.targetPassword.toByteArray().size,
                 isSuccess = true,
                 hexData = logHex,

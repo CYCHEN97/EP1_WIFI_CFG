@@ -57,12 +57,14 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import java.util.concurrent.atomic.AtomicBoolean
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -82,6 +84,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.model.BoundDevice
 import com.example.model.FM11NT083C_USER_EEPROM_BYTES
 import com.example.model.IST_VENDOR_NAME
+import com.example.model.NFC_PROVISION_MAX_TLV_BYTES
 import com.example.model.NdefPayloadFormat
 import com.example.model.NfcAvailability
 import com.example.model.PayloadBuilder
@@ -94,6 +97,7 @@ import com.example.nfc.NfcWriteResult
 import com.example.ui.components.DetailRow
 import com.example.ui.components.ErrorBanner
 import com.example.ui.components.QrScannerDialog
+import com.example.ui.components.TimeZoneFieldSection
 import com.example.ui.components.WaitingWritePulseCard
 import com.example.ui.components.WifiAutoScanSection
 import com.example.ui.components.WifiPickerDialog
@@ -134,6 +138,7 @@ fun QuickProvisionScreen(
     onNameChange: (String) -> Unit,
     onSsidChange: (String) -> Unit,
     onPasswordChange: (String) -> Unit,
+    onTimeZoneChange: (String) -> Unit = {},
     onQrWifiImported: (ssid: String, password: String, deviceName: String?) -> Unit,
     onFormatChange: (NdefPayloadFormat) -> Unit,
     onOverwriteChange: (Boolean) -> Unit,
@@ -159,6 +164,14 @@ fun QuickProvisionScreen(
     var wifiScanTrigger by remember { mutableIntStateOf(0) }
     var showAllWifiPicker by remember { mutableStateOf(false) }
     var showWifiQrScanner by remember { mutableStateOf(false) }
+    var useSkipNdefCheck by remember { mutableStateOf(false) }
+    val isHandlingNfcTag = remember { AtomicBoolean(false) }
+
+    LaunchedEffect(state.step) {
+        if (state.step != QuickProvisionStep.WAITING_TAP) {
+            useSkipNdefCheck = false
+        }
+    }
 
     val latestState by rememberUpdatedState(state)
     val latestFindDuplicate by rememberUpdatedState(findDuplicateByUid)
@@ -207,50 +220,71 @@ fun QuickProvisionScreen(
             nfcAvailability == NfcAvailability.ENABLED &&
             !isModalBlockingNfc
 
-    DisposableEffect(shouldListenNfc, activity) {
+    DisposableEffect(shouldListenNfc, useSkipNdefCheck, activity) {
         if (activity != null && shouldListenNfc) {
             val callback = NfcAdapter.ReaderCallback { tag ->
-                val actualUid = NfcHelper.formatUid(tag.id)
-                if (actualUid.isBlank()) {
-                    mainHandler.post {
-                        onWriteResult(
-                            NfcWriteResult.Failure(
-                                scannedUid = null,
-                                message = "未能读取到芯片 UID，请将手机重新贴紧设备 NFC 感应区"
-                            )
-                        )
-                    }
+                if (!isHandlingNfcTag.compareAndSet(false, true)) {
                     return@ReaderCallback
                 }
-
-                val snapshot = latestState
-                if (!snapshot.overwriteExisting) {
-                    val existing = latestFindDuplicate(actualUid)
-                    if (existing != null) {
+                try {
+                    val actualUid = NfcHelper.formatUid(tag.id)
+                    if (actualUid.isBlank()) {
                         mainHandler.post {
-                            onDuplicateBlocked(actualUid, existing.name)
+                            useSkipNdefCheck = true
+                            onWriteResult(
+                                NfcWriteResult.Failure(
+                                    scannedUid = null,
+                                    message = "未能读取到芯片 UID，请将手机重新贴紧设备 NFC 感应区",
+                                    isRecoverableIoError = true
+                                )
+                            )
                         }
                         return@ReaderCallback
                     }
-                }
 
-                val livePayload = PayloadBuilder.buildPayload(
-                    format = snapshot.format,
-                    ssid = snapshot.ssid.trim(),
-                    password = snapshot.password,
-                    uid = actualUid,
-                    timestampMillis = System.currentTimeMillis()
-                )
-                val result = NfcHelper.writeNdefTextToTag(
-                    tag = tag,
-                    expectedUid = actualUid,
-                    payload = livePayload
-                )
-                mainHandler.post {
-                    onWriteResult(result)
+                    val snapshot = latestState
+                    if (!snapshot.overwriteExisting) {
+                        val existing = latestFindDuplicate(actualUid)
+                        if (existing != null) {
+                            mainHandler.post {
+                                onDuplicateBlocked(actualUid, existing.name)
+                            }
+                            return@ReaderCallback
+                        }
+                    }
+
+                    val livePayload = PayloadBuilder.buildPayload(
+                        format = snapshot.format,
+                        ssid = snapshot.ssid.trim(),
+                        password = snapshot.password,
+                        uid = actualUid,
+                        timestampMillis = System.currentTimeMillis(),
+                        timeZone = snapshot.timeZone
+                    )
+                    val result = NfcHelper.writeNdefTextToTag(
+                        tag = tag,
+                        expectedUid = actualUid,
+                        payload = livePayload,
+                        skipNdefCheck = useSkipNdefCheck
+                    )
+                    NfcHelper.triggerWriteFeedback(context, result is NfcWriteResult.Success)
+                    mainHandler.post {
+                        if (result is NfcWriteResult.Failure && result.isRecoverableIoError) {
+                            useSkipNdefCheck = !useSkipNdefCheck
+                        } else if (result is NfcWriteResult.Success) {
+                            useSkipNdefCheck = false
+                        }
+                        onWriteResult(result)
+                    }
+                } finally {
+                    isHandlingNfcTag.set(false)
                 }
             }
-            NfcHelper.enableReaderMode(activity, callback)
+            NfcHelper.enableReaderMode(
+                activity = activity,
+                callback = callback,
+                skipNdefCheck = useSkipNdefCheck
+            )
             onDispose {
                 NfcHelper.disableReaderMode(activity)
             }
@@ -259,12 +293,13 @@ fun QuickProvisionScreen(
         }
     }
 
-    val previewPayload = remember(state.format, state.ssid, state.password) {
+    val previewPayload = remember(state.format, state.ssid, state.password, state.timeZone) {
         PayloadBuilder.buildPayload(
             format = state.format,
             ssid = state.ssid.trim().ifEmpty { "IST_Office_5G" },
             password = state.password,
-            uid = "04:E2:8A:19:4C:72:01"
+            uid = "04:E2:8A:19:4C:72:01",
+            timeZone = state.timeZone
         )
     }
     val footprint = remember(previewPayload) {
@@ -538,6 +573,13 @@ fun QuickProvisionScreen(
                                         .fillMaxWidth()
                                         .testTag("quick_provision_password_input")
                                 )
+
+                                TimeZoneFieldSection(
+                                    timeZone = state.timeZone,
+                                    errorMessage = state.timeZoneError,
+                                    testTagPrefix = "quick_provision_tz",
+                                    onTimeZoneChange = onTimeZoneChange
+                                )
                             }
                         }
                     }
@@ -608,15 +650,16 @@ fun QuickProvisionScreen(
                                             verticalAlignment = Alignment.CenterVertically
                                         ) {
                                             Text(
-                                                text = "下发报文预览（含 vendor=$IST_VENDOR_NAME 与实时 UID/ts）",
+                                                text = "下发报文预览（含 vendor=$IST_VENDOR_NAME / UID / ts / tz）",
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = MutedInk,
                                                 modifier = Modifier.weight(1f)
                                             )
+                                            val withinProtocolLimit = footprint.eepromUsedBytes <= NFC_PROVISION_MAX_TLV_BYTES
                                             Text(
-                                                text = "${footprint.eepromUsedBytes} / $FM11NT083C_USER_EEPROM_BYTES B",
+                                                text = "${footprint.eepromUsedBytes} / $NFC_PROVISION_MAX_TLV_BYTES B",
                                                 style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                                                color = if (footprint.isWithinCapacity) TechBlue else AlertRed
+                                                color = if (withinProtocolLimit) TechBlue else AlertRed
                                             )
                                         }
                                         LinearProgressIndicator(
@@ -791,6 +834,7 @@ fun QuickProvisionScreen(
                                     ) {
                                         DetailRow("待绑定设备名", state.deviceName.trim())
                                         DetailRow("目标 Wi-Fi", state.ssid.trim())
+                                        DetailRow("设备时区 (tz)", state.timeZone, mono = true)
                                         DetailRow("报文格式", state.format.label)
                                         DetailRow("厂商字段", "$IST_VENDOR_NAME (含实时系统时间戳)")
                                         DetailRow(

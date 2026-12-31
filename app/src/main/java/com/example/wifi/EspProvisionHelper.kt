@@ -39,6 +39,7 @@ import com.example.model.EspTransportMode
 import com.example.model.EspWifiApItem
 import com.example.model.IST_VENDOR_NAME
 import com.example.model.TimeFormatter
+import com.example.model.TimeZoneHelper
 import com.example.nfc.NfcHelper
 import org.greenrobot.eventbus.EventBus
 import org.greenrobot.eventbus.Subscribe
@@ -109,6 +110,7 @@ object EspNetworkConfigCodec {
     const val CMD_FIELD_UID = 5
     const val CMD_FIELD_VENDOR = 6
     const val CMD_FIELD_TS = 7
+    const val CMD_FIELD_TZ = 8
 
     private const val RESP_FIELD_STATUS = 1
     private const val RESP_STATUS_FIELD_WIFI_STA_STATE = 2
@@ -134,14 +136,16 @@ object EspNetworkConfigCodec {
         passphrase: String,
         uid: String,
         vendor: String,
-        ts: String
+        ts: String,
+        tz: String = TimeZoneHelper.defaultTimeZoneId()
     ): ByteArray {
         val cmdBytes = encodeCmdSetWifiConfig(
             ssid = ssid,
             passphrase = passphrase,
             uid = uid,
             vendor = vendor,
-            ts = ts
+            ts = ts,
+            tz = tz
         )
         val out = ByteArrayOutputStream()
         writeVarintField(out, PAYLOAD_FIELD_MSG, MSG_TYPE_CMD_SET_WIFI_CONFIG)
@@ -154,7 +158,8 @@ object EspNetworkConfigCodec {
         passphrase: String,
         uid: String,
         vendor: String,
-        ts: String
+        ts: String,
+        tz: String = TimeZoneHelper.defaultTimeZoneId()
     ): ByteArray {
         val out = ByteArrayOutputStream()
         writeBytesField(out, CMD_FIELD_SSID, ssid.toByteArray(Charsets.UTF_8))
@@ -172,6 +177,9 @@ object EspNetworkConfigCodec {
         val cleanTs = ts.trim()
         if (cleanTs.isNotEmpty()) {
             writeBytesField(out, CMD_FIELD_TS, cleanTs.toByteArray(Charsets.UTF_8))
+        }
+        if (tz.isNotEmpty()) {
+            writeBytesField(out, CMD_FIELD_TZ, tz.toByteArray(Charsets.UTF_8))
         }
         return out.toByteArray()
     }
@@ -819,6 +827,7 @@ object EspProvisionHelper {
         uid: String,
         vendor: String,
         timestamp: String = TimeFormatter.formatCompactTimestamp(),
+        timeZone: String = TimeZoneHelper.defaultTimeZoneId(),
         onProgress: (EspProvisionPhase) -> Unit,
         onSuccess: () -> Unit,
         onFailed: (String) -> Unit
@@ -826,6 +835,12 @@ object EspProvisionHelper {
         val device = activeDevice
         if (device == null) {
             onFailed("设备连接已失效，请重新连接 ESP 设备")
+            return
+        }
+
+        val tzError = TimeZoneHelper.validate(timeZone)
+        if (tzError != null) {
+            onFailed(tzError)
             return
         }
 
@@ -846,7 +861,8 @@ object EspProvisionHelper {
                     passphrase = password,
                     uid = resolvedUid,
                     vendor = resolvedVendor,
-                    ts = resolvedTs
+                    ts = resolvedTs,
+                    tz = timeZone
                 )
 
                 device.sendDataToCustomEndPoint(
@@ -1459,10 +1475,11 @@ object EspProvisionHelper {
         password: String,
         uid: String = "",
         vendor: String = IST_VENDOR_NAME,
-        ts: String = TimeFormatter.formatCompactTimestamp()
+        ts: String = TimeFormatter.formatCompactTimestamp(),
+        tz: String = TimeZoneHelper.defaultTimeZoneId()
     ): Pair<String, String> {
         val cleanUid = EspProvisionCredentialsProvider.normalizeUid(uid).ifEmpty { deviceId }
-        val summaryPayload = "{\"transport\":\"${transport.shortLabel}\",\"security\":\"${security.name}\",\"uid\":\"$cleanUid\",\"vendor\":\"$vendor\",\"ssid\":\"$ssid\",\"password\":\"$password\",\"ts\":\"$ts\"}"
+        val summaryPayload = "{\"transport\":\"${transport.shortLabel}\",\"security\":\"${security.name}\",\"uid\":\"$cleanUid\",\"vendor\":\"$vendor\",\"ssid\":\"$ssid\",\"password\":\"$password\",\"ts\":\"$ts\",\"tz\":\"$tz\"}"
         val bytes = summaryPayload.toByteArray(Charsets.UTF_8)
         val hex = NfcHelper.formatHexDump(bytes, 8)
         val ascii = NfcHelper.formatAsciiPreview(bytes)

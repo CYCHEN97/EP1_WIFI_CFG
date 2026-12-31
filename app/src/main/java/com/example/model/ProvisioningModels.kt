@@ -4,9 +4,103 @@ import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 
 const val FM11NT083C_USER_EEPROM_BYTES = 888
+const val NFC_PROVISION_MAX_TLV_BYTES = 512
 const val IST_VENDOR_NAME = "IST"
+const val MAX_TIMEZONE_ID_UTF8_BYTES = 63
+const val FALLBACK_IANA_TIMEZONE = "Asia/Shanghai"
+
+object TimeZoneHelper {
+    val commonZones: List<String> = listOf(
+        "Asia/Shanghai",
+        "Asia/Hong_Kong",
+        "Asia/Taipei",
+        "Asia/Tokyo",
+        "Asia/Seoul",
+        "Asia/Singapore",
+        "Europe/London",
+        "Europe/Paris",
+        "Europe/Berlin",
+        "America/New_York",
+        "America/Chicago",
+        "America/Los_Angeles",
+        "Australia/Sydney",
+        "UTC"
+    )
+
+    private val numericOffsetRegex = Regex("^[+-]?\\d+$")
+    private val literalOffsetRegex = Regex("^(GMT|UTC|UT)[+-]\\d{1,2}(:?\\d{2})?$", RegexOption.IGNORE_CASE)
+    private val legacyEtcExact = setOf("UTC", "Etc/UTC", "GMT", "Etc/GMT", "Universal", "Zulu", "Greenwich")
+
+    /**
+     * Exact case-sensitive IANA timezone ID set derived from platform tzdata (zones + links/aliases),
+     * excluding non-IANA numeric/colon offsets and legacy SystemV entries.
+     */
+    val validIanaIds: Set<String> by lazy {
+        val raw = TimeZone.getAvailableIDs()
+        raw.filterTo(linkedSetOf()) { id ->
+            id.isNotBlank() &&
+                !id.contains('\u0000') &&
+                id.toByteArray(Charsets.UTF_8).size <= MAX_TIMEZONE_ID_UTF8_BYTES &&
+                !id.startsWith("SystemV/") &&
+                !numericOffsetRegex.matches(id) &&
+                !literalOffsetRegex.matches(id) &&
+                (id.contains('/') || id in legacyEtcExact)
+        }
+    }
+
+    val sortedIanaIds: List<String> by lazy {
+        val commonSet = commonZones.toSet()
+        val commonValid = commonZones.filter { it in validIanaIds }
+        val others = validIanaIds.filterNot { it in commonSet }.sorted()
+        commonValid + others
+    }
+
+    fun defaultTimeZoneId(): String {
+        val sysId = runCatching { TimeZone.getDefault().id }.getOrDefault("")
+        return if (validate(sysId) == null) sysId else FALLBACK_IANA_TIMEZONE
+    }
+
+    /**
+     * Returns null if valid per EP1_31I01 V1.1 spec, or a localized error message otherwise.
+     * Matching is strictly case-sensitive and preserves the exact ID (including aliases/links).
+     */
+    fun validate(tz: String?): String? {
+        if (tz.isNullOrEmpty()) {
+            return "请选择设备所在地的 IANA 时区 ID（如 Asia/Shanghai）"
+        }
+        if (tz.contains('\u0000')) {
+            return "时区 ID 不能包含空字符 (NUL)，请重新选择"
+        }
+        val utf8Bytes = tz.toByteArray(Charsets.UTF_8).size
+        if (utf8Bytes !in 1..MAX_TIMEZONE_ID_UTF8_BYTES) {
+            return "时区 ID 长度须为 1~$MAX_TIMEZONE_ID_UTF8_BYTES 字节，请重新选择"
+        }
+        if (numericOffsetRegex.matches(tz) || literalOffsetRegex.matches(tz)) {
+            return "不支持偏移量格式（如「$tz」），请选择完整 IANA 时区 ID（如 Asia/Shanghai）"
+        }
+        if (tz !in validIanaIds) {
+            return "未知或大小写不匹配的 IANA 时区 ID「$tz」，请重新选择"
+        }
+        return null
+    }
+
+    fun isValid(tz: String?): Boolean = validate(tz) == null
+
+    fun formatOffsetLabel(tzId: String, nowMillis: Long = System.currentTimeMillis()): String {
+        if (!isValid(tzId)) return ""
+        val tz = TimeZone.getTimeZone(tzId)
+        val offsetMs = tz.getOffset(nowMillis)
+        val totalMinutes = offsetMs / 60_000
+        val sign = if (totalMinutes >= 0) "+" else "-"
+        val absMin = kotlin.math.abs(totalMinutes)
+        val hours = absMin / 60
+        val mins = absMin % 60
+        return "UTC%s%02d:%02d".format(sign, hours, mins)
+    }
+}
 
 enum class AppTab(val label: String) {
     DEVICES("设备列表"),
@@ -33,8 +127,8 @@ enum class NdefPayloadFormat(
     val label: String,
     val description: String
 ) {
-    JSON("JSON", "JSON 格式", "{\"ssid\":\"...\",\"password\":\"...\",\"uid\":\"04E28A...\",\"vendor\":\"IST\",\"ts\":\"yyyyMMddHHmmss\"}"),
-    KEY_VALUE("KEY_VALUE", "键值对", "SSID=...;PWD=...;VENDOR=IST;TS=..."),
+    JSON("JSON", "JSON 格式", "{\"ssid\":\"...\",\"password\":\"...\",\"uid\":\"04E28A...\",\"vendor\":\"IST\",\"ts\":\"yyyyMMddHHmmss\",\"tz\":\"Asia/Shanghai\"}"),
+    KEY_VALUE("KEY_VALUE", "键值对", "SSID=...;PWD=...;VENDOR=IST;TS=...;TZ=Asia/Shanghai"),
     WIFI_URI("WIFI_URI", "WIFI URI", "WIFI:T:WPA;S:...;P:...;V:IST;;");
 
     companion object {
@@ -102,16 +196,17 @@ object PayloadBuilder {
         password: String,
         uid: String,
         vendor: String = IST_VENDOR_NAME,
-        timestampMillis: Long = System.currentTimeMillis()
+        timestampMillis: Long = System.currentTimeMillis(),
+        timeZone: String = TimeZoneHelper.defaultTimeZoneId()
     ): String {
         val ts = TimeFormatter.formatCompactTimestamp(timestampMillis)
-        val normalizedUid = uid.replace(":", "")
+        val normalizedUid = uid.replace(":", "").uppercase(Locale.US)
         return when (format) {
             NdefPayloadFormat.JSON -> {
-                "{\"ssid\":\"${escapeJson(ssid)}\",\"password\":\"${escapeJson(password)}\",\"uid\":\"${escapeJson(normalizedUid)}\",\"vendor\":\"${escapeJson(vendor)}\",\"ts\":\"${escapeJson(ts)}\"}"
+                "{\"ssid\":\"${escapeJson(ssid)}\",\"password\":\"${escapeJson(password)}\",\"uid\":\"${escapeJson(normalizedUid)}\",\"vendor\":\"${escapeJson(vendor)}\",\"ts\":\"${escapeJson(ts)}\",\"tz\":\"${escapeJson(timeZone)}\"}"
             }
             NdefPayloadFormat.KEY_VALUE -> {
-                "SSID=$ssid;PWD=$password;VENDOR=$vendor;TS=$ts"
+                "SSID=$ssid;PWD=$password;VENDOR=$vendor;TS=$ts;TZ=$timeZone"
             }
             NdefPayloadFormat.WIFI_URI -> {
                 val authType = if (password.isEmpty()) "nopass" else "WPA"
@@ -211,9 +306,11 @@ data class ProvisionDialogState(
     val step: ProvisionStep = ProvisionStep.FORM,
     val ssid: String = "",
     val password: String = "",
+    val timeZone: String = TimeZoneHelper.defaultTimeZoneId(),
     val format: NdefPayloadFormat = NdefPayloadFormat.JSON,
     val ssidError: String? = null,
     val passwordError: String? = null,
+    val timeZoneError: String? = null,
     val writeError: String? = null,
     val writtenPayload: String = "",
     val writtenByteCount: Int = 0,
@@ -233,12 +330,14 @@ data class QuickProvisionState(
     val deviceName: String = "",
     val ssid: String = "",
     val password: String = "",
+    val timeZone: String = TimeZoneHelper.defaultTimeZoneId(),
     val format: NdefPayloadFormat = NdefPayloadFormat.JSON,
     val overwriteExisting: Boolean = false,
     val step: QuickProvisionStep = QuickProvisionStep.FORM,
     val nameError: String? = null,
     val ssidError: String? = null,
     val passwordError: String? = null,
+    val timeZoneError: String? = null,
     val writeError: String? = null,
     val lastBoundDevice: BoundDevice? = null,
     val writtenPayload: String = "",
@@ -359,7 +458,7 @@ enum class EspProvisionPhase(val label: String, val progressFraction: Float) {
     READING_PROTO_VER("正在读取设备 /proto-ver 版本与 IST 身份信息...", 0.30f),
     RESETTING_STATE("正在重置设备配网状态（清理上次失败状态）...", 0.38f),
     HANDSHAKING_SEC2("正在执行 Sec2 (SRP6a + AES-256-GCM) 安全握手...", 0.48f),
-    SENDING_CONFIG("正在下发 Wi-Fi 凭证与 UID/Vendor/TS 校验字段...", 0.66f),
+    SENDING_CONFIG("正在下发 Wi-Fi 凭证与 UID/Vendor/TS/TZ 校验字段...", 0.66f),
     APPLYING_CONFIG("设备已通过身份校验，正在应用配置并连接路由器...", 0.80f),
     VERIFYING_STATUS("正在轮询设备入网状态（屏幕稍后自动刷新）...", 0.90f),
     RESTORING_NETWORK("配网已确认成功，正在断开热点并恢复手机网络...", 0.96f),
@@ -796,8 +895,10 @@ data class WifiProvisionState(
     val espWifiList: List<EspWifiApItem> = emptyList(),
     val targetSsid: String = "",
     val targetPassword: String = "",
+    val targetTimeZone: String = TimeZoneHelper.defaultTimeZoneId(),
     val ssidError: String? = null,
     val passwordError: String? = null,
+    val timeZoneError: String? = null,
     val isProvisioning: Boolean = false,
     val provisionPhase: EspProvisionPhase = EspProvisionPhase.IDLE,
     val errorMessage: String? = null,

@@ -1,9 +1,11 @@
 package com.example
 
 import com.example.model.FM11NT083C_USER_EEPROM_BYTES
+import com.example.model.NFC_PROVISION_MAX_TLV_BYTES
 import com.example.model.NdefPayloadFormat
 import com.example.model.PayloadBuilder
 import com.example.model.ScannedWifiNetwork
+import com.example.model.TimeZoneHelper
 import com.example.nfc.NfcHelper
 import com.example.wifi.WifiScannerHelper
 import org.junit.Assert.assertEquals
@@ -40,10 +42,11 @@ class ProvisioningUnitTest {
             ssid = "123",
             password = "1234567890",
             uid = uid,
-            timestampMillis = sampleMillis
+            timestampMillis = sampleMillis,
+            timeZone = "Asia/Shanghai"
         )
         assertEquals(
-            "{\"ssid\":\"123\",\"password\":\"1234567890\",\"uid\":\"1D557AD1030010\",\"vendor\":\"IST\",\"ts\":\"$expectedTs\"}",
+            "{\"ssid\":\"123\",\"password\":\"1234567890\",\"uid\":\"1D557AD1030010\",\"vendor\":\"IST\",\"ts\":\"$expectedTs\",\"tz\":\"Asia/Shanghai\"}",
             json
         )
 
@@ -52,16 +55,18 @@ class ProvisioningUnitTest {
             ssid = "IST_Display",
             password = "pass12345",
             uid = uid,
-            timestampMillis = sampleMillis
+            timestampMillis = sampleMillis,
+            timeZone = "Asia/Shanghai"
         )
-        assertEquals("SSID=IST_Display;PWD=pass12345;VENDOR=IST;TS=$expectedTs", kv)
+        assertEquals("SSID=IST_Display;PWD=pass12345;VENDOR=IST;TS=$expectedTs;TZ=Asia/Shanghai", kv)
 
         val uri = PayloadBuilder.buildPayload(
             format = NdefPayloadFormat.WIFI_URI,
             ssid = "IST_Display",
             password = "pass12345",
             uid = uid,
-            timestampMillis = sampleMillis
+            timestampMillis = sampleMillis,
+            timeZone = "Asia/Shanghai"
         )
         assertEquals("WIFI:T:WPA;S:IST_Display;P:pass12345;V:IST;;", uri)
 
@@ -70,9 +75,33 @@ class ProvisioningUnitTest {
             ssid = "IST_Guest",
             password = "",
             uid = uid,
-            timestampMillis = sampleMillis
+            timestampMillis = sampleMillis,
+            timeZone = "Asia/Shanghai"
         )
         assertEquals("WIFI:T:nopass;S:IST_Guest;P:;V:IST;;", openUri)
+    }
+
+    @Test
+    fun `TimeZoneHelper validates IANA IDs strictly and rejects invalid formats`() {
+        assertEquals(512, NFC_PROVISION_MAX_TLV_BYTES)
+        assertTrue(TimeZoneHelper.isValid(TimeZoneHelper.defaultTimeZoneId()))
+
+        // Valid IANA IDs and aliases
+        assertTrue(TimeZoneHelper.isValid("Asia/Shanghai"))
+        assertTrue(TimeZoneHelper.isValid("Asia/Chongqing"))
+        assertTrue(TimeZoneHelper.isValid("America/New_York"))
+        assertTrue(TimeZoneHelper.isValid("UTC"))
+
+        // Invalid formats must be rejected
+        assertFalse(TimeZoneHelper.isValid(""))
+        assertFalse(TimeZoneHelper.isValid("   "))
+        assertFalse(TimeZoneHelper.isValid("480"))
+        assertFalse(TimeZoneHelper.isValid("+08:00"))
+        assertFalse(TimeZoneHelper.isValid("GMT+08:00"))
+        assertFalse(TimeZoneHelper.isValid("asia/shanghai"))
+        assertFalse(TimeZoneHelper.isValid("Unknown/City"))
+        assertFalse(TimeZoneHelper.isValid("Asia/Shanghai\u0000"))
+        assertFalse(TimeZoneHelper.isValid("A".repeat(64)))
     }
 
     @Test
@@ -183,5 +212,99 @@ class ProvisioningUnitTest {
         assertTrue(hex.contains("1D 8F EA 48 00 00 12"))
         assertTrue(hex.contains("0000: 03 00 FE 00 00 00 00 00"))
         assertTrue(ascii.contains("........"))
+    }
+
+    @Test
+    fun `isLikelyType2Tag accepts NfcA SAK 0x00 and MifareUltralight, rejects ISO-DEP and Classic`() {
+        assertTrue(NfcHelper.isLikelyType2Tag(0x00, arrayOf("android.nfc.tech.NfcA", "android.nfc.tech.Ndef")))
+        assertTrue(NfcHelper.isLikelyType2Tag(0x00, arrayOf("android.nfc.tech.MifareUltralight")))
+        assertFalse(NfcHelper.isLikelyType2Tag(0x20, arrayOf("android.nfc.tech.NfcA", "android.nfc.tech.IsoDep")))
+        assertFalse(NfcHelper.isLikelyType2Tag(0x08, arrayOf("android.nfc.tech.NfcA", "android.nfc.tech.MifareClassic")))
+    }
+
+    @Test
+    fun `parseType2Header decodes FM11NT083C CC, capacity, writability, and ignores CC-only lock bit`() {
+        // Unlocked FM11NT083C header: CC = E1 10 6F 00 (888 bytes user area, RW), static lock bit 3 (CC lock) set
+        val header = ByteArray(16)
+        header[10] = 0x08 // CC lock only, pages 4..15 unlocked
+        header[11] = 0x00
+        header[12] = 0xE1.toByte()
+        header[13] = 0x10
+        header[14] = 0x6F
+        header[15] = 0x00
+
+        val info = NfcHelper.parseType2Header(header)!!
+        assertTrue(info.isCcInitialized)
+        assertTrue(info.isWritable)
+        assertFalse(info.userAreaStaticLocked)
+        assertEquals(888, info.userMemoryBytes)
+
+        // Read-only via CC3=0x0F
+        val readOnlyCc = header.copyOf()
+        readOnlyCc[15] = 0x0F
+        assertFalse(NfcHelper.parseType2Header(readOnlyCc)!!.isWritable)
+
+        // User-area static lock on page 4..7
+        val staticLocked = header.copyOf()
+        staticLocked[10] = 0x10
+        val lockedInfo = NfcHelper.parseType2Header(staticLocked)!!
+        assertTrue(lockedInfo.userAreaStaticLocked)
+        assertFalse(lockedInfo.isWritable)
+
+        // Unformatted blank CC
+        val blank = ByteArray(16)
+        assertFalse(NfcHelper.parseType2Header(blank)!!.isCcInitialized)
+    }
+
+    @Test
+    fun `buildType2WritePages pads to 4-byte pages and buildType2CommitOrder writes Page 0x04 last`() {
+        val frame = byteArrayOf(0x03, 0x05, 0xD1.toByte(), 0x01, 0x02, 0xFE.toByte())
+        val pages = NfcHelper.buildType2WritePages(frame, startPage = 4)
+        assertEquals(2, pages.size)
+        assertEquals(4, pages[0].first)
+        assertTrue(pages[0].second.contentEquals(byteArrayOf(0x03, 0x05, 0xD1.toByte(), 0x01)))
+        assertEquals(5, pages[1].first)
+        assertTrue(pages[1].second.contentEquals(byteArrayOf(0x02, 0xFE.toByte(), 0x00, 0x00)))
+
+        val commitOrder = NfcHelper.buildType2CommitOrder(pages)
+        assertEquals(listOf(5, 4), commitOrder.map { it.first })
+    }
+
+    @Test
+    fun `isType2WriteAck accepts empty or 0x0A ACK and rejects NACK`() {
+        assertTrue(NfcHelper.isType2WriteAck(null))
+        assertTrue(NfcHelper.isType2WriteAck(ByteArray(0)))
+        assertTrue(NfcHelper.isType2WriteAck(byteArrayOf(0x0A)))
+        assertFalse(NfcHelper.isType2WriteAck(byteArrayOf(0x00)))
+        assertFalse(NfcHelper.isType2WriteAck(byteArrayOf(0x04)))
+    }
+
+    @Test
+    fun `selectChangedType2Pages skips unchanged pages and commits Page 0x04 last`() {
+        val p4Old = byteArrayOf(0x03, 0x05, 0xD1.toByte(), 0x01)
+        val p4New = byteArrayOf(0x03, 0x06, 0xD1.toByte(), 0x01)
+        val p5Same = byteArrayOf(0xAA.toByte(), 0xBB.toByte(), 0xCC.toByte(), 0xDD.toByte())
+        val p6New = byteArrayOf(0x11, 0x22, 0xFE.toByte(), 0x00)
+        val p6Old = byteArrayOf(0x11, 0x22, 0x33, 0x00)
+
+        val target = listOf(4 to p4New, 5 to p5Same, 6 to p6New)
+        val existing = mapOf(4 to p4Old, 5 to p5Same, 6 to p6Old)
+
+        val changed = NfcHelper.selectChangedType2Pages(target, existing)
+        assertEquals(listOf(6, 4), changed.map { it.first })
+
+        // When nothing changed, 0 pages are written
+        val identical = NfcHelper.selectChangedType2Pages(
+            target,
+            mapOf(4 to p4New, 5 to p5Same, 6 to p6New)
+        )
+        assertTrue(identical.isEmpty())
+
+        // When Page 0x04 is unchanged, only changed payload pages are written
+        val onlyPayload = NfcHelper.selectChangedType2Pages(
+            target,
+            mapOf(4 to p4New, 5 to p5Same, 6 to p6Old)
+        )
+        assertEquals(listOf(6), onlyPayload.map { it.first })
     }
 }

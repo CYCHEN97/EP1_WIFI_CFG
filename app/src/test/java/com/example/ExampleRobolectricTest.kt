@@ -165,6 +165,7 @@ class ExampleRobolectricTest {
         assertTrue(payload.contains("\"uid\":\"1D8FEA48000012\""))
         assertTrue(payload.contains("\"vendor\":\"IST\""))
         assertTrue(payload.contains("\"ts\":\""))
+        assertTrue(payload.contains("\"tz\":\""))
         val ndefBytes = android.nfc.NdefMessage(
             arrayOf(android.nfc.NdefRecord.createTextRecord("en", payload))
         ).toByteArray()
@@ -186,6 +187,7 @@ class ExampleRobolectricTest {
         assertTrue(writeLog.asciiData!!.contains("1D8FEA48000012"))
         assertTrue(writeLog.asciiData.contains("IST"))
         assertTrue(writeLog.asciiData.contains("\"ts\":\""))
+        assertTrue(writeLog.asciiData.contains("\"tz\":\""))
         assertTrue(writeLog.asciiData.contains("ist-network"))
         assertTrue(writeLog.asciiData.contains("12344321"))
 
@@ -554,13 +556,14 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `extended CmdSetWifiConfig protobuf encodes ssid, passphrase, uid(5), vendor(6), and ts(7) cleanly`() {
+    fun `extended CmdSetWifiConfig protobuf encodes ssid, passphrase, uid(5), vendor(6), ts(7), and tz(8) cleanly`() {
         val payloadBytes = EspNetworkConfigCodec.buildExtendedSetWifiConfigPayload(
             ssid = "IST_Lab_24G",
             passphrase = "ist_password_123",
             uid = "1D:55:7A:D1:03:00:10",
             vendor = "IST",
-            ts = "20261207103000"
+            ts = "20261207103000",
+            tz = "Asia/Shanghai"
         )
 
         val decodedPayload = EspNetworkConfigCodec.decodePayload(payloadBytes)
@@ -573,6 +576,7 @@ class ExampleRobolectricTest {
         assertEquals("1D557AD1030010", wireFields[5])
         assertEquals("IST", wireFields[6])
         assertEquals("20261207103000", wireFields[7])
+        assertEquals("Asia/Shanghai", wireFields[8])
 
         // Verify RespSetWifiConfig InternalError (5) & RespGetWifiStatus AUTH_FAILED / NETWORK_NOT_FOUND / Connected
         assertEquals(
@@ -635,6 +639,7 @@ class ExampleRobolectricTest {
         val ascii = log.asciiData.orEmpty()
         assertTrue(payload.contains("UID=1D557AD1030010"))
         assertTrue(payload.contains("VENDOR=IST"))
+        assertTrue(payload.contains("TZ="))
         // Checklist §6 security rule: NEVER log Sec2 username or PoP
         assertTrue(!log.summary.contains("wifiprov"))
         assertTrue(!log.summary.contains("abcd1234"))
@@ -806,5 +811,69 @@ class ExampleRobolectricTest {
         assertEquals("大堂电子水牌", restored.name)
         assertEquals("IST_Lobby", restored.wifiSsid)
         assertEquals(ProvisionStatus.PROVISIONED, restored.status)
+    }
+
+    @Test
+    fun `timezone validation blocks invalid tz in NFC and SoftAP provisioning`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val vm = ProvisionerViewModel(ProvisioningRepository(context))
+
+        // 1. Bind a device for ProvisionDialog testing
+        vm.openBindDialog()
+        vm.onTagScannedForBind("04:11:22:33:44:55:66", 7)
+        vm.updateBindDeviceName("时区测试屏")
+        vm.confirmBindDevice()
+        val device = vm.devices.value.first()
+
+        // ProvisionDialog rejects invalid tz values
+        vm.openProvisionDialog(device)
+        vm.updateProvisionSsid("IST_Test")
+        vm.updateProvisionPassword("12345678")
+        for (badTz in listOf("", "+08:00", "asia/shanghai")) {
+            vm.updateProvisionTimeZone(badTz)
+            vm.startWaitingForWriteTap()
+            assertNotNull(vm.provisionDialog.value.timeZoneError)
+            assertEquals(ProvisionStep.FORM, vm.provisionDialog.value.step)
+        }
+        vm.updateProvisionTimeZone("Asia/Shanghai")
+        vm.startWaitingForWriteTap()
+        assertNull(vm.provisionDialog.value.timeZoneError)
+        assertEquals(ProvisionStep.WAITING_TAP, vm.provisionDialog.value.step)
+        vm.closeProvisionDialog()
+
+        // 2. QuickProvision rejects invalid tz values
+        vm.updateQuickProvisionName("一键测试屏")
+        vm.updateQuickProvisionSsid("IST_Test")
+        vm.updateQuickProvisionPassword("12345678")
+        for (badTz in listOf("", "+08:00", "asia/shanghai")) {
+            vm.updateQuickProvisionTimeZone(badTz)
+            vm.startQuickProvisionTap()
+            assertNotNull(vm.quickProvision.value.timeZoneError)
+            assertEquals(QuickProvisionStep.FORM, vm.quickProvision.value.step)
+        }
+        vm.updateQuickProvisionTimeZone("Asia/Shanghai")
+        vm.startQuickProvisionTap()
+        assertNull(vm.quickProvision.value.timeZoneError)
+        assertEquals(QuickProvisionStep.WAITING_TAP, vm.quickProvision.value.step)
+
+        // 3. SoftAP prepareEspWifiProvision rejects invalid tz values
+        val protoInfo = EspProtoVerParser.parse(
+            """{"prov":{"ver":"v1.1","sec_ver":2,"sec_patch_ver":1,"cap":["wifi_scan"]},"ist":{"cap":["04112233445566","IST"]}}"""
+        )
+        vm.selectEspTransport(EspTransportMode.SOFTAP)
+        vm.updateEspSoftApSsid("EP1_TZ01")
+        assertTrue(vm.proceedEspToConnectStep())
+        vm.setEspConnecting("EP1_TZ01", "SOFTAP:EP1_TZ01")
+        vm.onEspDeviceConnected(protoInfo)
+        vm.updateEspTargetSsid("IST_Test")
+        vm.updateEspTargetPassword("12345678")
+        for (badTz in listOf("", "+08:00", "asia/shanghai")) {
+            vm.updateEspTargetTimeZone(badTz)
+            assertFalse(vm.prepareEspWifiProvision())
+            assertNotNull(vm.wifiProvision.value.timeZoneError)
+        }
+        vm.updateEspTargetTimeZone("Asia/Shanghai")
+        assertTrue(vm.prepareEspWifiProvision())
+        assertNull(vm.wifiProvision.value.timeZoneError)
     }
 }

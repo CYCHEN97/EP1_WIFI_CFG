@@ -53,11 +53,13 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import java.util.concurrent.atomic.AtomicBoolean
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -76,6 +78,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.model.FM11NT083C_USER_EEPROM_BYTES
 import com.example.model.IST_VENDOR_NAME
+import com.example.model.NFC_PROVISION_MAX_TLV_BYTES
 import com.example.model.NdefPayloadFormat
 import com.example.model.NfcAvailability
 import com.example.model.PayloadBuilder
@@ -113,6 +116,7 @@ fun ProvisionDeviceDialog(
     nfcAvailability: NfcAvailability,
     onSsidChange: (String) -> Unit,
     onPasswordChange: (String) -> Unit,
+    onTimeZoneChange: (String) -> Unit = {},
     onQrWifiImported: (ssid: String, password: String) -> Unit,
     onFormatChange: (NdefPayloadFormat) -> Unit,
     onStartWriteTap: () -> Unit,
@@ -134,6 +138,14 @@ fun ProvisionDeviceDialog(
     var wifiScanTrigger by remember(device.id) { mutableIntStateOf(0) }
     var showAllWifiPicker by remember(device.id) { mutableStateOf(false) }
     var showWifiQrScanner by remember(device.id) { mutableStateOf(false) }
+    var useSkipNdefCheck by remember(device.id) { mutableStateOf(false) }
+    val isHandlingNfcTag = remember(device.id) { AtomicBoolean(false) }
+
+    LaunchedEffect(state.isOpen, state.step) {
+        if (!state.isOpen || state.step != ProvisionStep.WAITING_TAP) {
+            useSkipNdefCheck = false
+        }
+    }
 
     val wifiPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
@@ -174,16 +186,17 @@ fun ProvisionDeviceDialog(
         }
     }
 
-    val previewTimestampMillis = remember(device.id, state.step, state.format, state.ssid, state.password) {
+    val previewTimestampMillis = remember(device.id, state.step, state.format, state.ssid, state.password, state.timeZone) {
         System.currentTimeMillis()
     }
-    val previewPayload = remember(state.format, state.ssid, state.password, device.uid, previewTimestampMillis) {
+    val previewPayload = remember(state.format, state.ssid, state.password, state.timeZone, device.uid, previewTimestampMillis) {
         PayloadBuilder.buildPayload(
             format = state.format,
             ssid = state.ssid.trim(),
             password = state.password,
             uid = device.uid,
-            timestampMillis = previewTimestampMillis
+            timestampMillis = previewTimestampMillis,
+            timeZone = state.timeZone
         )
     }
     val footprint = remember(previewPayload) {
@@ -193,7 +206,16 @@ fun ProvisionDeviceDialog(
     // Activate NFC ReaderMode when waiting to write NDEF payload or clear tag data
     val isWaitingTap =
         state.step == ProvisionStep.WAITING_TAP || state.step == ProvisionStep.WAITING_CLEAR_TAP
-    DisposableEffect(state.isOpen, state.step, nfcAvailability, state.format, state.ssid, state.password, device.uid) {
+    DisposableEffect(
+        state.isOpen,
+        state.step,
+        nfcAvailability,
+        useSkipNdefCheck,
+        state.format,
+        state.ssid,
+        state.password,
+        device.uid
+    ) {
         if (
             activity != null &&
             state.isOpen &&
@@ -202,33 +224,53 @@ fun ProvisionDeviceDialog(
         ) {
             val isClearTap = state.step == ProvisionStep.WAITING_CLEAR_TAP
             val callback = NfcAdapter.ReaderCallback { tag ->
-                if (isClearTap) {
-                    val result = NfcHelper.clearTagData(
-                        tag = tag,
-                        expectedUid = device.uid
-                    )
-                    mainHandler.post {
-                        onClearResult(result)
+                if (!isHandlingNfcTag.compareAndSet(false, true)) {
+                    return@ReaderCallback
+                }
+                try {
+                    if (isClearTap) {
+                        val result = NfcHelper.clearTagData(
+                            tag = tag,
+                            expectedUid = device.uid
+                        )
+                        NfcHelper.triggerWriteFeedback(context, result is NfcClearResult.Success)
+                        mainHandler.post {
+                            onClearResult(result)
+                        }
+                    } else {
+                        val writePayload = PayloadBuilder.buildPayload(
+                            format = state.format,
+                            ssid = state.ssid.trim(),
+                            password = state.password,
+                            uid = device.uid,
+                            timestampMillis = System.currentTimeMillis(),
+                            timeZone = state.timeZone
+                        )
+                        val result = NfcHelper.writeNdefTextToTag(
+                            tag = tag,
+                            expectedUid = device.uid,
+                            payload = writePayload,
+                            skipNdefCheck = useSkipNdefCheck
+                        )
+                        NfcHelper.triggerWriteFeedback(context, result is NfcWriteResult.Success)
+                        mainHandler.post {
+                            if (result is NfcWriteResult.Failure && result.isRecoverableIoError) {
+                                useSkipNdefCheck = !useSkipNdefCheck
+                            } else if (result is NfcWriteResult.Success) {
+                                useSkipNdefCheck = false
+                            }
+                            onWriteResult(result)
+                        }
                     }
-                } else {
-                    val writePayload = PayloadBuilder.buildPayload(
-                        format = state.format,
-                        ssid = state.ssid.trim(),
-                        password = state.password,
-                        uid = device.uid,
-                        timestampMillis = System.currentTimeMillis()
-                    )
-                    val result = NfcHelper.writeNdefTextToTag(
-                        tag = tag,
-                        expectedUid = device.uid,
-                        payload = writePayload
-                    )
-                    mainHandler.post {
-                        onWriteResult(result)
-                    }
+                } finally {
+                    isHandlingNfcTag.set(false)
                 }
             }
-            val started = NfcHelper.enableReaderMode(activity, callback)
+            val started = NfcHelper.enableReaderMode(
+                activity = activity,
+                callback = callback,
+                skipNdefCheck = !isClearTap && useSkipNdefCheck
+            )
             if (!started) {
                 mainHandler.post {
                     if (isClearTap) {
@@ -433,6 +475,13 @@ fun ProvisionDeviceDialog(
                                         .testTag("provision_password_input")
                                 )
 
+                                TimeZoneFieldSection(
+                                    timeZone = state.timeZone,
+                                    errorMessage = state.timeZoneError,
+                                    testTagPrefix = "provision_tz",
+                                    onTimeZoneChange = onTimeZoneChange
+                                )
+
                                 // NDEF format switcher
                                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                     Text(
@@ -491,14 +540,15 @@ fun ProvisionDeviceDialog(
                                             verticalAlignment = Alignment.CenterVertically
                                         ) {
                                             Text(
-                                                text = "实时报文预览 (含厂商 $IST_VENDOR_NAME 与系统时间)",
+                                                text = "实时报文预览 (含 $IST_VENDOR_NAME / ts / tz)",
                                                 style = MaterialTheme.typography.labelMedium,
                                                 color = MutedInk
                                             )
+                                            val withinProtocolLimit = footprint.eepromUsedBytes <= NFC_PROVISION_MAX_TLV_BYTES
                                             Text(
-                                                text = "${footprint.eepromUsedBytes} / $FM11NT083C_USER_EEPROM_BYTES Bytes",
+                                                text = "${footprint.eepromUsedBytes} / $NFC_PROVISION_MAX_TLV_BYTES Bytes",
                                                 style = MonoTextStyle.copy(
-                                                    color = if (footprint.isWithinCapacity) TechBlue else AlertRed,
+                                                    color = if (withinProtocolLimit) TechBlue else AlertRed,
                                                     fontWeight = FontWeight.Bold
                                                 ),
                                                 modifier = Modifier.testTag("provision_eeprom_usage_text")
@@ -611,6 +661,7 @@ fun ProvisionDeviceDialog(
                                     ) {
                                         DetailRow("厂商信息", "$IST_VENDOR_NAME (富创通)")
                                         DetailRow("系统时间 (ts)", "刷卡写入时自动获取")
+                                        DetailRow("设备时区 (tz)", state.timeZone, mono = true)
                                         DetailRow("目标设备 UID", device.uid, mono = true)
                                         DetailRow("待写入 Wi-Fi", state.ssid.trim())
                                         DetailRow("报文格式", "${state.format.label} (${footprint.ndefMessageBytes} B)")
